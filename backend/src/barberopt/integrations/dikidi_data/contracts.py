@@ -100,6 +100,7 @@ class ServiceLine:
     quantity: int | None = None
     fulfilled: bool | None = None
     price_basis: PriceBasis | None = None
+    amount_minor: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
