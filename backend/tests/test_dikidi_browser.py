@@ -208,6 +208,42 @@ def test_filter_binds_calendar_to_checked_numeric_identity(local_page):
     assert limited.state == "partial" and len(limited.rows) == 1
 
 
+@pytest.mark.parametrize("redraw", [True, False])
+def test_month_transition_needs_new_calendar_rows(local_page, redraw):
+    html = SCHEDULE_HTML.replace(
+        '<span class="sch_months--val">Декабрь 2026</span>',
+        '<button class="sch_months--prev">предыдущий</button>'
+        '<span class="sch_months--val">Январь 2027</span>',
+    ).replace(
+        "const start = id === '101' ? '09:00' : '11:30';",
+        "const start = window.calendarRedrawn ? (id === '101' ? '09:00' : '11:30') : '13:00';",
+    )
+    replacement = (
+        "setTimeout(() => {window.calendarRedrawn = true; draw(ids);}, 150);"
+        if redraw
+        else ""
+    )
+    local_page.set_content(
+        html
+        + """
+        <script>
+            document.querySelector('.sch_months--prev').onclick = () => {
+                document.querySelector('.sch_months--val').textContent = 'Декабрь 2026';
+                """
+        + replacement
+        + """
+            };
+        </script>
+        """
+    )
+    result = read.schedule(local_page, DAY, DAY, lambda: 3_000 if redraw else 400)
+    if redraw:
+        assert result.state == "complete"
+        assert [row.intervals[0].starts_at.hour for row in result.rows] == [9, 11]
+    else:
+        assert result.state == "partial" and not result.rows
+
+
 JOURNAL_HTML = """
     <div class="journal458" data-datetime="2026-12-08 00:00:00" data-company="91">
       <button class="journal458-calendar-prev">назад</button>

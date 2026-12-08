@@ -61,6 +61,7 @@ STAFF_OPTIONS = (
     '.sch_filter ul.dropdown-menu.inner .option-item[data-value^="item master "]'
 )
 SCHEDULE_MONTH = ".sch_months--val"
+SCHEDULE_ROW = ".sch_sheet--row:visible"
 JOURNAL = ".journal458[data-datetime]"
 RECORD = ".journal458-record"
 DIALOG = ".modal.journal-record"
@@ -88,6 +89,21 @@ STAFF_SELECTION_JS = r"""() =>
     [...document.querySelectorAll('.sch_filter select option:checked')]
         .map(el => el.value.match(/^item master ([1-9]\d{0,15})$/)?.[1])
         .filter(Boolean)"""
+
+MONTH_GRID_REFRESH_JS = r"""({previousRows, previousCaption, count}) => {
+    const visible = el => el.getClientRects().length > 0;
+    const heading = document.querySelector('.sch_months--val');
+    if (!heading || heading.innerText.trim() === previousCaption) return false;
+    const days = [...document.querySelectorAll('.sch_day--number')].filter(visible);
+    if (days.length !== count || !days.every((el, i) => el.innerText.trim() === String(i + 1))) {
+        return false;
+    }
+    const rows = [...document.querySelectorAll('.sch_sheet--row')].filter(visible);
+    return rows.length > 0 && rows.every(row => !previousRows.includes(row) &&
+        [...row.children].filter(cell => cell.classList.contains('sch_sheet--cell')).length === count
+    );
+}"""
+
 SCHEDULE_ROWS_JS = r"""() => {
     const visible = el => el.getClientRects().length > 0;
     const days = [...document.querySelectorAll('.sch_day--number')]
@@ -291,7 +307,7 @@ def browse_month(
     month = page.locator(SCHEDULE_MONTH)
     if month.count() != 1:
         return False
-    current_text = month.inner_text(timeout=timeout())
+    current_text = month.inner_text(timeout=timeout()).strip()
     current = month_key(current_text)
     if current is None:
         return False
@@ -300,18 +316,38 @@ def browse_month(
     if abs(diff) > 12:
         return False
     arrow = ".sch_months--next" if diff > 0 else ".sch_months--prev"
+    step = 1 if diff > 0 else -1
     for _ in range(abs(diff)):
         control = page.locator(f"{arrow}:visible")
         if control.count() != 1:
             return False
-        control.click(timeout=timeout())
-        page.wait_for_function(
-            "previous => document.querySelector('.sch_months--val')?.innerText !== previous",
-            arg=current_text,
-            timeout=timeout(),
-        )
-        current_text = month.inner_text(timeout=timeout())
-    return month_key(current_text) == target
+        year, month_index = divmod(current[0] * 12 + current[1] - 1 + step, 12)
+        next_month = (year, month_index + 1)
+        previous_rows = page.locator(SCHEDULE_ROW).element_handles()
+        if not previous_rows:
+            return False
+        try:
+            control.click(timeout=timeout())
+            # The month heading can change while the grid still shows the previous month.
+            page.wait_for_function(
+                MONTH_GRID_REFRESH_JS,
+                arg={
+                    "previousRows": previous_rows,
+                    "previousCaption": current_text,
+                    "count": calendar.monthrange(*next_month)[1],
+                },
+                timeout=timeout(),
+            )
+        except PlaywrightTimeout:
+            return False
+        finally:
+            for row in previous_rows:
+                row.dispose()
+        current_text = month.inner_text(timeout=timeout()).strip()
+        if month_key(current_text) != next_month:
+            return False
+        current = next_month
+    return current == target
 
 
 def schedule_options(page: "Page", timeout: Callable[[], int]) -> tuple[str, ...]:
@@ -431,7 +467,7 @@ def schedule(
     for target, days in dates_by_month.items():
         if not browse_month(page, target, timeout):
             complete = False
-            continue
+            break
         roster = schedule_options(page, timeout)
         if not roster:
             complete = False
