@@ -259,6 +259,8 @@ function ConnectionPanel({
 
 export default function Control({ role, onExpired }: { role: Role; onExpired: () => void }) {
   const [data, setData] = useState<ControlState | null>(null);
+  const [defaultPeriod, setDefaultPeriod] = useState<Period | null>(null);
+  const [selectedDay, setSelectedDay] = useState<string>();
   const [attempt, setAttempt] = useState(0);
   const [pending, setPending] = useState(true);
   const [error, setError] = useState("");
@@ -269,11 +271,21 @@ export default function Control({ role, onExpired }: { role: Role; onExpired: ()
     setAttempt((value) => value + 1);
   }
 
+  function selectDay(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const day = new FormData(event.currentTarget).get("day");
+    if (typeof day !== "string" || !day) return;
+    setSelectedDay(day);
+    reload();
+  }
+
   useEffect(() => {
     const controller = new AbortController();
-    getControl(controller.signal)
+    getControl(controller.signal, selectedDay)
       .then((result) => {
-        if (!controller.signal.aborted) setData(result);
+        if (controller.signal.aborted) return;
+        setData(result);
+        if (!selectedDay) setDefaultPeriod(result.period);
       })
       .catch((failure) => {
         if (controller.signal.aborted) return;
@@ -288,24 +300,33 @@ export default function Control({ role, onExpired }: { role: Role; onExpired: ()
         if (!controller.signal.aborted) setPending(false);
       });
     return () => controller.abort();
-  }, [attempt, onExpired]);
+  }, [attempt, onExpired, selectedDay]);
 
   return (
     <section aria-labelledby="control-title">
       <Link to={`/${role}`}>назад в кабинет</Link>
       <h1 className="control-title" id="control-title">интеграция DIKIDI</h1>
       <button type="button" disabled={pending} onClick={reload}>обновить состояние</button>
+      {defaultPeriod && (
+        <form className="control-form" onSubmit={selectDay}>
+          <label>
+            дата состояния
+            <input type="date" name="day" defaultValue={defaultPeriod.start_date} required />
+          </label>
+          <button type="submit" disabled={pending}>показать</button>
+        </form>
+      )}
       {pending && <p role="status">проверяем состояние…</p>}
       {error && <p className="error" role="alert">{error}</p>}
       {data && (
         <>
-          <p>состояние на {showDay(data.period.start_date)}, МСК</p>
+          <p role="status">состояние на {showDay(data.period.start_date)}, МСК</p>
           {data.connections.length === 0 && <p>нет подключённых филиалов</p>}
           {data.connections.map((connection) => (
             <ConnectionPanel
               key={connection.id}
               connection={connection}
-              period={data.period}
+              period={defaultPeriod ?? data.period}
               reload={reload}
               onExpired={onExpired}
             />

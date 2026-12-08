@@ -215,7 +215,7 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
   }
 
   if (!liveUrl) {
-    await t.test("контроль DIKIDI, запрос задачи и проверка выгрузки", async (controlTest) => {
+    await t.test("контроль DIKIDI по дате, запрос задачи и проверка выгрузки", async (controlTest) => {
       const context = await browser.newContext({
         viewport: { width: 390, height: 844 },
         isMobile: true,
@@ -225,6 +225,8 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
       const page = await context.newPage();
       const id = randomUUID();
       const day = "2030-01-15";
+      const pilotDay = "2030-01-14";
+      const otherDay = "2030-01-13";
       const at = "2030-01-15T12:15:00Z";
       const sampleFile = Buffer.from("synthetic smoke input");
       const schedule = {
@@ -246,13 +248,28 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
           }],
         }],
       };
+      const statusQueries = [];
       let requests = 0;
       await page.route("**/api/v1/integrations/dikidi/connections**", async (route) => {
         const request = route.request();
-        if (request.method() === "GET") return route.fulfill({ json: sample });
+        const url = new URL(request.url());
+        if (request.method() === "GET") {
+          statusQueries.push(Object.fromEntries(url.searchParams));
+          const requestedDay = url.searchParams.get("start_date");
+          if (!requestedDay) return route.fulfill({ json: sample });
+          const connection = sample.connections[0];
+          const visits = requestedDay === pilotDay
+            ? { ...schedule, state: "empty" }
+            : { ...connection.visits, state: "absent", observed_at: null };
+          return route.fulfill({
+            json: {
+              period: { start_date: requestedDay, end_date: requestedDay },
+              connections: [{ ...connection, visits }],
+            },
+          });
+        }
         assert.equal(request.headers()["x-barberopt-request"], "1");
         requests += 1;
-        const url = new URL(request.url());
         if (url.pathname.endsWith(`/${id}/sync`)) {
           assert.deepEqual(request.postDataJSON(), { mode: "evening" });
           return route.fulfill({ json: { state: "queued", job: null } });
@@ -281,6 +298,29 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
       await page.getByText("история синхронизаций").click();
       await page.getByText(/ошибка|нужен повторный вход в DIKIDI/).last().waitFor();
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+
+      const statusDay = page.getByLabel("дата состояния");
+      const showStatus = page.getByRole("button", { name: "показать", exact: true });
+      await page.getByText("состояние на 15.01.2030, МСК", { exact: true }).waitFor();
+      assert.equal(await statusDay.inputValue(), day);
+
+      await statusDay.fill(pilotDay);
+      await showStatus.click();
+      await page.getByText("состояние на 14.01.2030, МСК", { exact: true }).waitFor();
+      await page.getByText("пустой снимок, актуален", { exact: false }).waitFor();
+
+      await statusDay.fill(otherDay);
+      await showStatus.click();
+      await page.getByText("состояние на 13.01.2030, МСК", { exact: true }).waitFor();
+      await page.getByText("пока нет данных", { exact: true }).waitFor();
+
+      assert.deepEqual(statusQueries, [
+        {},
+        { start_date: pilotDay, end_date: pilotDay },
+        { start_date: otherDay, end_date: otherDay },
+      ]);
+      assert.equal(await page.getByLabel("начало периода").inputValue(), day);
+      assert.equal(await page.getByLabel("конец периода").inputValue(), day);
 
       await page.getByLabel("режим обновления").selectOption("evening");
       await page.getByRole("button", { name: "запросить обновление" }).click();

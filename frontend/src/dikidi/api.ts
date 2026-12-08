@@ -93,8 +93,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return response.json();
 }
 
-export function getControl(signal: AbortSignal) {
-  return request<ControlState>("", { signal });
+export function getControl(signal: AbortSignal, day?: string) {
+  const query = day ? `?${new URLSearchParams({ start_date: day, end_date: day })}` : "";
+  return request<ControlState>(query, { signal });
 }
 
 export function requestSync(id: string, mode: SyncMode) {
