@@ -132,6 +132,7 @@ class Observation:
     schedule: Section[ScheduleDay] = Section()
     services: Section[ServiceObservation] = Section()
     visits: Section[VisitObservation] = Section()
+    file_days: tuple[date, ...] | None = None
 
 
 def normalize_visit_status(value: str) -> VisitStatus:

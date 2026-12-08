@@ -45,6 +45,7 @@ from barberopt.integrations.dikidi_data.evidence import (
     visit_changes,
 )
 from barberopt.integrations.dikidi_data.models import (
+    DikidiExcelEmployeeAlias,
     DikidiProfile,
     DikidiReview,
     DikidiRevision,
@@ -57,6 +58,7 @@ from barberopt.integrations.dikidi_data.normalize import (
     identifier,
     normalize,
     period,
+    text,
 )
 from barberopt.integrations.dikidi_data.reconcile import (
     ImportPreview,
@@ -135,38 +137,82 @@ def bind_employee(
     project_id: str,
     employee_external_id: str,
     employee_id: UUID,
+    excel_header: str | None = None,
 ) -> None:
-    """Bind a confirmed external employee ID before its first independent import."""
+    """Bind a confirmed external employee ID and optionally a reviewed file header."""
     if identifier(employee_external_id) is None:
         raise InvalidObservation("invalid_identifier")
     employee = session.get(Employee, employee_id)
     if employee is None or employee.organization_id != organization_id:
         raise InvalidObservation("invalid_employee")
+    header = text(text(excel_header).casefold()) if excel_header is not None else None
     source, _ = _lock_scope(session, organization_id, branch_id, project_id)
+    if header is not None:
+        other = session.scalar(
+            select(DikidiExcelEmployeeAlias.employee_external_id).where(
+                DikidiExcelEmployeeAlias.source_id == source.id,
+                DikidiExcelEmployeeAlias.header == header,
+            )
+        )
+        if other is not None and other != employee_external_id:
+            raise InvalidObservation("excel_employee_alias_conflict")
     existing = _identity(session, source.id, "employee", employee_external_id)
-    if existing is not None:
-        if existing.internal_id != employee.id:
-            raise InvalidObservation("employee_mapping_conflict")
-        return
-    duplicate = session.scalar(
-        select(ExternalIdentity.internal_id).where(
-            ExternalIdentity.source_id == source.id,
-            ExternalIdentity.kind == "employee",
-            ExternalIdentity.internal_id == employee.id,
-        )
-    )
-    if duplicate is not None:
+    if existing is not None and existing.internal_id != employee.id:
         raise InvalidObservation("employee_mapping_conflict")
-    session.add(
-        ExternalIdentity(
-            source_id=source.id,
-            kind="employee",
-            external_id=employee_external_id,
-            internal_id=employee.id,
-            payload_digest="0" * 64,
+    if existing is None:
+        duplicate = session.scalar(
+            select(ExternalIdentity.internal_id).where(
+                ExternalIdentity.source_id == source.id,
+                ExternalIdentity.kind == "employee",
+                ExternalIdentity.internal_id == employee.id,
+            )
         )
+        if duplicate is not None:
+            raise InvalidObservation("employee_mapping_conflict")
+        session.add(
+            ExternalIdentity(
+                source_id=source.id,
+                kind="employee",
+                external_id=employee_external_id,
+                internal_id=employee.id,
+                payload_digest="0" * 64,
+            )
+        )
+        _ensure_membership(session, organization_id, branch_id, employee.id)
+    if header is not None:
+        alias = session.get(DikidiExcelEmployeeAlias, (source.id, employee_external_id))
+        if alias is None:
+            session.add(
+                DikidiExcelEmployeeAlias(
+                    source_id=source.id,
+                    employee_external_id=employee_external_id,
+                    header=header,
+                )
+            )
+        else:
+            alias.header = header
+
+
+def excel_employee_bindings(
+    session: Session,
+    *,
+    organization_id: UUID,
+    branch_id: UUID,
+    project_id: str,
+) -> dict[str, str]:
+    source = scoped_source(session, organization_id, branch_id, project_id)
+    if source is None:
+        return {}
+    return dict(
+        session.execute(
+            select(
+                DikidiExcelEmployeeAlias.header,
+                DikidiExcelEmployeeAlias.employee_external_id,
+            ).where(DikidiExcelEmployeeAlias.source_id == source.id)
+        )
+        .tuples()
+        .all()
     )
-    _ensure_membership(session, organization_id, branch_id, employee.id)
 
 
 def set_service_category(
@@ -589,8 +635,19 @@ class _Import:
             and row.status_observed is True
             and stored is not None
         ):
-            if row.employee_external_id is None:
-                employee_id = stored.employee_id
+            if day != stored.day or (
+                row.employee_external_id is not None
+                and employee_id != stored.employee_id
+            ):
+                self.hold(
+                    "visits",
+                    day,
+                    "visit_removal_identity_conflict",
+                    details,
+                    row.external_id,
+                )
+                return
+            employee_id = stored.employee_id
             row = replace(row, starts_at=stored.starts_at, ends_at=stored.ends_at)
             day = stored.day
         if (
@@ -709,7 +766,7 @@ class _Import:
             }
         )
         self.store_schedule(accepted_days)
-        if self.quality["visits"] == "empty":
+        if self.quality["visits"] == "empty" and not obs.visits.evidence:
             for day in _stored_visit_days(
                 self.session, self.source, obs.start_date, obs.end_date
             ):
@@ -954,7 +1011,14 @@ def data_status(
                     known_visits = _stored_visit_days(
                         session, source, start_date, end_date
                     )
+                by_day = evidence.get(name)
                 for day in affected:
+                    if (
+                        run.channel == "excel"
+                        and by_day
+                        and day.isoformat() not in by_day
+                    ):
+                        continue
                     day_state = state
                     if name == "visits" and state == "empty":
                         # Historic runs sometimes marked an empty list despite durable visits.
@@ -963,9 +1027,7 @@ def data_status(
                             day_state = "partial"
                     remember(name, "", day, day_state, run.captured_at)
                     dimensions = (
-                        evidence.get(name, {})
-                        .get(day.isoformat(), {})
-                        .get("fields", {})
+                        (by_day or {}).get(day.isoformat(), {}).get("fields", {})
                     )
                     for dimension in FIELD_NAMES[name]:
                         observed = dimensions.get(dimension, "partial")

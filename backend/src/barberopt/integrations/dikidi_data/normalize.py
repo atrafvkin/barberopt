@@ -272,9 +272,21 @@ def normalize(observation: Observation) -> Observation:
     visits = _section(observation.visits, _visit, lambda row: row.external_id)
     employees = _section(observation.employees, _employee, lambda row: row.external_id)
     services = _section(observation.services, _service, lambda row: row.external_id)
+    visit_days = tuple(row.starts_at.astimezone(MOSCOW).date() for row in visits.rows)
+    file_days = observation.file_days
+    if file_days is not None and (
+        observation.channel != "excel"
+        or visits.state != "partial"
+        or not 1 <= len(file_days) <= MAX_PERIOD_DAYS
+        or any(type(day) is not date for day in file_days)
+        or len(set(file_days)) != len(file_days)
+        or not set(visit_days).issubset(file_days)
+    ):
+        raise InvalidObservation("invalid_file_scope")
     days = (
         *(row.day for row in schedule.rows),
-        *(row.starts_at.astimezone(MOSCOW).date() for row in visits.rows),
+        *visit_days,
+        *(file_days or ()),
         *(
             item.day
             for section in (schedule, visits, employees, services)

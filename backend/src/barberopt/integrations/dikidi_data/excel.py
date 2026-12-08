@@ -226,7 +226,9 @@ def _sheet_records(
 
     known_columns = {}
     if employee_bindings:
-        labels = {column: str(header[column]).strip().casefold() for column in active}
+        labels = {
+            column: " ".join(header[column].split()).casefold() for column in active
+        }
         occurrences = Counter(labels.values())
         known_columns = {
             column: employee_bindings[label]
@@ -324,7 +326,8 @@ def parse_excel(
         date.fromordinal(number)
         for number in range(start_date.toordinal(), end_date.toordinal() + 1)
     }
-    if not required <= days:
+    covered_days = tuple(sorted(required & days))
+    if not covered_days:
         raise ExcelImportError("period_not_covered")
     return Observation(
         project_id=project_id,
@@ -332,4 +335,5 @@ def parse_excel(
         end_date=end_date,
         channel="excel",
         visits=Section("partial", tuple(candidates)),
+        file_days=covered_days,
     )

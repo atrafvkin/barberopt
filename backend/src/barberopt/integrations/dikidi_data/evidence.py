@@ -75,7 +75,8 @@ def coverage_payload(
             continue
         evidence = {item.day: item for item in section.evidence}
         by_day[name] = {}
-        for day in requested:
+        selected = observation.file_days if name == "visits" else None
+        for day in selected or requested:
             proof = evidence.get(day)
             if name == "schedule":
                 rows = [row for row in section.rows if row.day == day]
