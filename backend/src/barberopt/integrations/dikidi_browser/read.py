@@ -6,6 +6,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
+from itertools import pairwise
+from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
@@ -13,6 +15,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from barberopt.integrations.dikidi_data.contracts import (
     MOSCOW,
+    DayEvidence,
     EmployeeObservation,
     Interval,
     ScheduleDay,
@@ -90,6 +93,20 @@ STAFF_SELECTION_JS = r"""() =>
         .map(el => el.value.match(/^item master ([1-9]\d{0,15})$/)?.[1])
         .filter(Boolean)"""
 
+STAFF_OPTIONS_JS = r"""() =>
+    [...document.querySelectorAll('.sch_filter select option')]
+        .map(el => el.value.match(/^item master ([1-9]\d{0,15})$/)?.[1])
+        .filter(Boolean)"""
+
+SINGLE_STAFF_GRID_JS = r"""({id, previousRows}) => {
+    const selected = [...document.querySelectorAll('.sch_filter select option:checked')]
+        .filter(e => e.value.startsWith('item master '));
+    const rows = [...document.querySelectorAll('.sch_sheet--row')]
+        .filter(e => e.getClientRects().length > 0);
+    return selected.length === 1 && selected[0].value === 'item master ' + id
+        && rows.length === 1 && (previousRows.length > 1 || !previousRows.includes(rows[0]));
+}"""
+
 MONTH_GRID_REFRESH_JS = r"""({previousRows, previousCaption, count}) => {
     const visible = el => el.getClientRects().length > 0;
     const heading = document.querySelector('.sch_months--val');
@@ -152,15 +169,21 @@ JOURNAL_DATE_JS = r"""({date, day, month}) => {
     return cards.every(card => card.getAttribute('data-date')?.slice(0, 10) === date);
 }"""
 
-DETAIL_JS = r"""dialog => {
+DETAIL_JS = r"""(dialog, recordId) => {
     const visible = el => el.getClientRects().length > 0;
+    if (dialog.closest('[aria-busy="true"]')) return null;
+    const markers = [...dialog.querySelectorAll('.sms-status[data-record-id]')].filter(visible);
+    if (markers.length !== 1 || markers[0].getAttribute('data-record-id') !== recordId) return null;
     const active = el => el.classList.contains("active") ||
         el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-selected") === "true";
     const statuses = [...dialog.querySelectorAll("button[data-client-status-id]")]
         .filter(el => visible(el) && active(el)).map(el => el.innerText.trim());
     const sections = [...dialog.querySelectorAll(".services")].filter(visible);
     const section = sections.length === 1 ? sections[0] : null;
-    const rows = [...dialog.querySelectorAll(".services .service-item")];
+    const rows = section ? [...section.querySelectorAll('.service-item')] : [];
+    const outside = [...dialog.querySelectorAll('.services .service-item[data-service-id]')]
+        .some(item => /^[1-9]\d{0,15}$/.test(item.getAttribute('data-service-id') || '') &&
+            !section?.contains(item));
     const lines = rows
         .filter(visible).map(item => {
             const price = item.querySelector(".info-price input[name$='[price]']");
@@ -181,7 +204,7 @@ DETAIL_JS = r"""dialog => {
         lines,
         rowCount: rows.length,
         servicesReady: Boolean(section?.matches('.services.clearfix') &&
-            !section.closest('[aria-busy="true"]') && rows.every(item => section.contains(item))),
+            !section.closest('[aria-busy="true"]') && !outside),
     };
 }"""
 
@@ -376,9 +399,9 @@ def select_employee(
 ) -> bool:
     previous = page.evaluate(STAFF_SELECTION_JS)
     if roster_count == 1 and previous == [employee_id]:
-        return True
+        return page.locator(SCHEDULE_ROW).count() == 1
     menu = page.locator(SCHEDULE_FILTER)
-    if roster_count > 1 and len(previous) == 1:
+    if roster_count > 1 and previous == [employee_id]:
         if menu.get_attribute("aria-expanded", timeout=timeout()) != "true":
             menu.click(timeout=timeout())
         all_staff = page.locator(
@@ -387,10 +410,20 @@ def select_employee(
         if all_staff.count() != 1:
             return False
         all_staff.click(timeout=timeout())
-        page.wait_for_function(
-            """() => document.querySelectorAll('.sch_sheet--row').length > 1""",
-            timeout=timeout(),
-        )
+        try:
+            page.wait_for_function(
+                """count => {
+                    const checked = [...document.querySelectorAll('.sch_filter select option:checked')]
+                        .filter(e => e.value.startsWith('item master '));
+                    const rows = [...document.querySelectorAll('.sch_sheet--row')]
+                        .filter(e => e.getClientRects().length > 0);
+                    return checked.length === count && rows.length === count;
+                }""",
+                arg=roster_count,
+                timeout=min(timeout(), 5_000),
+            )
+        except PlaywrightTimeout:
+            return False
     if menu.get_attribute("aria-expanded", timeout=timeout()) != "true":
         menu.click(timeout=timeout())
     option = page.locator(
@@ -398,23 +431,30 @@ def select_employee(
     )
     if option.count() != 1:
         return False
-    option.click(timeout=timeout())
-    page.wait_for_function(
-        """id => {
-            const selected = [...document.querySelectorAll('.sch_filter select option:checked')]
-                .filter(e => e.value.startsWith("item master "));
-            return selected.length === 1 && selected[0].value === 'item master ' + id
-                && document.querySelectorAll('.sch_sheet--row').length === 1;
-        }""",
-        arg=employee_id,
-        timeout=timeout(),
-    )
+    previous_rows = page.locator(SCHEDULE_ROW).element_handles()
+    if not previous_rows:
+        return False
+    try:
+        option.click(timeout=min(timeout(), 5_000))
+        page.wait_for_function(
+            SINGLE_STAFF_GRID_JS,
+            arg={"id": employee_id, "previousRows": previous_rows},
+            timeout=min(timeout(), 5_000),
+        )
+    except PlaywrightTimeout:
+        return False
+    finally:
+        for row in previous_rows:
+            row.dispose()
     return True
 
 
 def schedule_day(employee_id: str, day: date, cell: dict) -> ScheduleDay:
     if not cell["working"]:
-        return ScheduleDay(employee_id, day, day_off=cell["off"], complete=cell["off"])
+        day_off = cell["off"] and not (
+            any(cell.get("starts", ())) or any(cell.get("ends", ()))
+        )
+        return ScheduleDay(employee_id, day, day_off=day_off, complete=day_off)
 
     starts = cell["starts"]
     ends = cell["ends"]
@@ -443,6 +483,9 @@ def schedule_day(employee_id: str, day: date, cell: dict) -> ScheduleDay:
         if starts_at >= ends_at:
             return ScheduleDay(employee_id, day, complete=False)
         intervals.append(Interval(starts_at, ends_at))
+    intervals.sort(key=lambda interval: interval.starts_at)
+    if any(left.ends_at > right.starts_at for left, right in pairwise(intervals)):
+        return ScheduleDay(employee_id, day, complete=False)
     return ScheduleDay(employee_id, day, tuple(intervals))
 
 
@@ -463,32 +506,52 @@ def schedule(
     for day in calendar_dates(start, end):
         dates_by_month.setdefault((day.year, day.month), []).append(day)
     results = []
-    complete = True
+    evidence = {
+        day: DayEvidence(day, scope_confirmed=False)
+        for day in calendar_dates(start, end)
+    }
     for target, days in dates_by_month.items():
         if not browse_month(page, target, timeout):
-            complete = False
             break
         roster = schedule_options(page, timeout)
         if not roster:
-            complete = False
             continue
-        if max_employees is not None and len(roster) > max_employees:
-            complete = False
+        available = page.evaluate(STAFF_OPTIONS_JS)
+        roster_complete = len(available) == len(roster) and set(available) == set(
+            roster
+        )
+        by_day: dict[date, list[ScheduleDay]] = {day: [] for day in days}
         for employee_id in roster[:max_employees]:
-            if not select_employee(page, employee_id, len(roster), timeout):
-                complete = False
+            try:
+                if not select_employee(page, employee_id, len(available), timeout):
+                    continue
+            except PlaywrightTimeout:
                 continue
             data = page.evaluate(SCHEDULE_ROWS_JS)
             expected_count = calendar.monthrange(*target)[1]
             header = [str(d) for d in range(1, expected_count + 1)]
             if data["days"] != header or len(data["cells"]) != expected_count:
-                complete = False
                 continue
             for day in days:
                 item = schedule_day(employee_id, day, data["cells"][day.day - 1])
-                complete = complete and item.complete
+                by_day[day].append(item)
                 results.append(item)
-    return Section("complete" if complete and results else "partial", tuple(results))
+        for day, rows in by_day.items():
+            evidence[day] = DayEvidence(
+                day,
+                scope_confirmed=bool(rows),
+                list_complete=roster_complete and len(rows) == len(roster),
+                details_complete=bool(rows) and all(row.complete for row in rows),
+                listed_count=len(rows),
+            )
+    complete = all(
+        day.list_complete and day.details_complete for day in evidence.values()
+    )
+    return Section(
+        "complete" if complete and results else "partial",
+        tuple(results),
+        tuple(evidence.values()),
+    )
 
 
 def journal_day(value: str | None) -> date | None:
@@ -545,6 +608,21 @@ def wait_for_journal_date(page: "Page", day: date, timeout: Callable[[], int]) -
     return True
 
 
+def open_calendar_view(page: "Page", timeout: Callable[[], int]) -> bool:
+    list_view = page.locator(f"{JOURNAL}.view-list:visible")
+    if not list_view.count():
+        return True
+    calendar_view = page.locator(".btn-view-journal:visible")
+    if calendar_view.count() != 1:
+        return False
+    try:
+        calendar_view.click(timeout=min(timeout(), 5_000))
+        list_view.wait_for(state="hidden", timeout=min(timeout(), 5_000))
+    except PlaywrightTimeout:
+        return False
+    return page.locator(".btn-view-journal.active:visible").count() == 1
+
+
 def visit_time(value: str | None, target: date) -> datetime | None:
     try:
         moment = datetime.fromisoformat(value or "")
@@ -567,7 +645,9 @@ def detail_fields(data: dict) -> tuple[tuple[ServiceLine, ...], int | None, int 
         price = money(row["price"])
         discount = money(row["discount"])
         cost = money(row["cost"])
-        lines.append(ServiceLine(name, identifier(row["id"]), price, discount))
+        lines.append(
+            ServiceLine(name, identifier(row["id"]), price, discount, amount_minor=cost)
+        )
         costs.append(cost)
         discounts.append(discount)
     amount = (
@@ -605,7 +685,7 @@ def detail_for_record(
             owner.wait_for(state="visible", timeout=min(timeout(), 3_000))
         except PlaywrightTimeout:
             return None
-        return window.evaluate(DETAIL_JS, timeout=timeout())
+        return window.evaluate(DETAIL_JS, record_id, timeout=timeout())
     finally:
         close = window.locator("button.bootbox-close-button.close:visible")
         if close.count() != 1:
@@ -622,27 +702,48 @@ def visits(
     timeout: Callable[[], int],
     *,
     max_visits: int | None = None,
+    on_detail_time: Callable[[float], None] | None = None,
 ) -> Section[VisitObservation]:
     results = []
-    all_explicitly_empty = True
+    evidence = []
+    root = page.locator(JOURNAL)
+    if root.get_attribute(
+        "data-company", timeout=timeout()
+    ) != project_id or not open_calendar_view(page, timeout):
+        return Section(
+            "partial",
+            evidence=tuple(
+                DayEvidence(day, scope_confirmed=False)
+                for day in calendar_dates(start, end)
+            ),
+        )
     for day in calendar_dates(start, end):
-        if not select_journal_date(page, day, timeout):
-            all_explicitly_empty = False
-            continue
-        root = page.locator(JOURNAL)
-        if root.get_attribute("data-company", timeout=timeout()) != project_id:
-            all_explicitly_empty = False
+        if (
+            root.get_attribute("data-company", timeout=timeout()) != project_id
+            or not select_journal_date(page, day, timeout)
+            or root.get_attribute("data-company", timeout=timeout()) != project_id
+        ):
+            evidence.append(DayEvidence(day, scope_confirmed=False))
             continue
         cards = page.locator(f"{JOURNAL} {RECORD}:visible").evaluate_all(CARD_JS)
         candidate_visits = [card for card in cards if card["hasService"]]
+        explicit_empty = not cards and has_empty_message(
+            page, JOURNAL, r"нет записей|записей нет|на этот день нет записей"
+        )
         if not candidate_visits:
-            all_explicitly_empty &= not cards and has_empty_message(
-                page, JOURNAL, r"нет записей|записей нет|на этот день нет записей"
+            evidence.append(
+                DayEvidence(
+                    day,
+                    scope_confirmed=True,
+                    list_complete=False,
+                    cancellations_covered=False,
+                    listed_count=0 if explicit_empty else None,
+                )
             )
             continue
-        all_explicitly_empty = False
+        observed = []
         for card in candidate_visits:
-            if max_visits is not None and len(results) >= max_visits:
+            if max_visits is not None and len(results) + len(observed) >= max_visits:
                 break
             record_id = identifier(card["id"])
             employee_id = identifier(card["employee"])
@@ -657,7 +758,12 @@ def visits(
                 if re.fullmatch(r"[1-9][0-9]{0,2}", duration)
                 else None
             )
-            detail = detail_for_record(page, record_id, timeout) if record_id else None
+            detail = None
+            if record_id:
+                started = monotonic()
+                detail = detail_for_record(page, record_id, timeout)
+                if on_detail_time:
+                    on_detail_time(monotonic() - started)
             status = "unknown"
             amount = discount = None
             lines = ()
@@ -669,13 +775,11 @@ def visits(
                 services_complete = (
                     detail["servicesReady"]
                     and detail["rowCount"] == len(lines) > 0
-                    and amount is not None
-                    and all(
-                        line.external_id and line.price_minor is not None
-                        for line in lines
-                    )
+                    and all(line.external_id for line in lines)
                 )
-            results.append(
+                if not services_complete:
+                    amount = discount = None
+            observed.append(
                 VisitObservation(
                     record_id,
                     employee_id,
@@ -686,8 +790,30 @@ def visits(
                     amount,
                     discount,
                     services_complete=services_complete,
+                    status_observed=status != "unknown",
                 )
             )
+        every_card_read = (
+            len(observed) == len(candidate_visits)
+            and all(
+                visit.external_id and visit.employee_external_id for visit in observed
+            )
+            and len({visit.external_id for visit in observed}) == len(observed)
+        )
+        evidence.append(
+            DayEvidence(
+                day,
+                scope_confirmed=True,
+                list_complete=False,
+                details_complete=every_card_read
+                and all(visit.services_complete for visit in observed),
+                statuses_complete=every_card_read
+                and all(visit.status_observed for visit in observed),
+                cancellations_covered=False,
+                listed_count=len(candidate_visits),
+            )
+        )
+        results.extend(observed)
 
     # Calendar cards do not establish coverage of deleted or hidden cancelled records.
     id_counts = Counter(record.external_id for record in results if record.external_id)
@@ -697,4 +823,15 @@ def visits(
         else record
         for record in results
     )
-    return Section("complete" if all_explicitly_empty else "partial", rows)
+    ambiguous_days = {
+        record.starts_at.date()
+        for record in results
+        if id_counts[record.external_id] > 1
+    }
+    observations = tuple(
+        replace(day, details_complete=False, statuses_complete=False)
+        if day.day in ambiguous_days
+        else day
+        for day in evidence
+    )
+    return Section("partial", rows, observations)

@@ -16,6 +16,12 @@ class BrowserMetrics:
     mean_tree_rss_bytes: int
     launches: int
     observation_bytes: int
+    browser_start_seconds: float = 0
+    employees_seconds: float = 0
+    services_seconds: float = 0
+    schedule_seconds: float = 0
+    journal_seconds: float = 0
+    journal_cards_seconds: float = 0
 
 
 class BrowserMeter:
