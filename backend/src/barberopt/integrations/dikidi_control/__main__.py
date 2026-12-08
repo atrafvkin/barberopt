@@ -14,8 +14,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from barberopt.config import Settings
 from barberopt.db import create_database_engine
-from barberopt.integrations.dikidi_control.models import DikidiConnection
+from barberopt.integrations.dikidi_control.dispatch import POLL_SECONDS, dispatch
+from barberopt.integrations.dikidi_control.models import DikidiConnection, DikidiSyncJob
 from barberopt.integrations.dikidi_control.queue import (
+    ACTIVE_STATUSES,
     MOSCOW,
     Claim,
     Mode,
@@ -25,6 +27,7 @@ from barberopt.integrations.dikidi_control.queue import (
     enqueue,
     enqueue_due,
     lock_connection,
+    record_failure,
 )
 from barberopt.integrations.dikidi_control.worker import CollectionFailure, run_one
 from barberopt.integrations.dikidi_data.catalog import CATEGORIES
@@ -76,6 +79,7 @@ def options() -> argparse.ArgumentParser:
     bind.add_argument("--connection-id", required=True, type=UUID)
     bind.add_argument("--external-employee-id", required=True)
     bind.add_argument("--employee-id", required=True, type=UUID)
+    bind.add_argument("--excel-header", help="явно сопоставить заголовок колонки Excel")
 
     mapping = commands.add_parser("map-service", help="сопоставить категорию услуги")
     mapping.add_argument("--connection-id", required=True, type=UUID)
@@ -84,11 +88,22 @@ def options() -> argparse.ArgumentParser:
     match.add_argument("--external-id")
     match.add_argument("--name")
 
-    commands.add_parser("schedule", help="поставить наступившие задачи на сегодня")
+    commands.add_parser("schedule", help="поставить последние наступившие задачи")
 
     worker = commands.add_parser("run-once", help="провести одну задачу и завершиться")
-    worker.add_argument("--connection-id", type=UUID)
-    worker.add_argument("--profile-dir", required=True, type=Path)
+    daemon = commands.add_parser(
+        "dispatch", help="обрабатывать очередь без простоя браузера"
+    )
+    for command in (worker, daemon):
+        command.add_argument("--connection-id", type=UUID)
+        command.add_argument("--profile-dir", required=True, type=Path)
+        command.add_argument("--allow-server", action="store_true")
+    daemon.add_argument(
+        "--poll-seconds", type=int, default=POLL_SECONDS, metavar="5–60"
+    )
+    daemon.add_argument("--max-jobs", type=int, default=4, choices=range(1, 9))
+    daemon.add_argument("--once", action="store_true")
+    daemon.add_argument("--enqueue-scheduled", action="store_true")
     return parser
 
 
@@ -122,6 +137,16 @@ def configure_connection(session: Session, args: argparse.Namespace) -> dict[str
     if args.enabled is not None:
         connection.enabled = args.enabled
     session.flush()
+    if args.enabled is False:
+        at = datetime.now(UTC)
+        active = session.scalars(
+            select(DikidiSyncJob).where(
+                DikidiSyncJob.connection_id == connection.id,
+                DikidiSyncJob.status.in_(ACTIVE_STATUSES),
+            )
+        )
+        for job in active:
+            record_failure(job, at=at, code="connection_disabled", retry=False)
     return {"connection_id": str(connection.id)}
 
 
@@ -144,7 +169,7 @@ def enqueue_manually(session: Session, args: argparse.Namespace) -> dict[str, ob
             mode=args.mode,
             period=period,
             at=at,
-            allow_auth_retry=True,
+            allow_auth_retry=connection.authorization_required,
         )
     except ValueError:
         raise LocalControlError("укажите период от 1 до 31 дня") from None
@@ -169,6 +194,7 @@ def configure_mapping(session: Session, args: argparse.Namespace) -> dict[str, s
             **scope,
             employee_external_id=args.external_employee_id,
             employee_id=args.employee_id,
+            excel_header=args.excel_header,
         )
         status = "employee_bound"
     else:
@@ -205,13 +231,7 @@ def execute_browser_job(
             )
         except BrowserWorkerError as error:
             raise CollectionFailure(error.code) from None
-        metrics = {
-            "elapsed_seconds": result.metrics.elapsed_seconds,
-            "mean_cpu_percent": result.metrics.mean_cpu_percent,
-            "peak_tree_rss_bytes": result.metrics.peak_tree_rss_bytes,
-            "launches": result.metrics.launches,
-            "observation_bytes": result.metrics.observation_bytes,
-        }
+        metrics = asdict(result.metrics)
         return result.observation
 
     result = run_one(session_factory, collect, connection_id=args.connection_id)
@@ -230,15 +250,36 @@ def main() -> int:
     except ValidationError:
         parser.exit(2, "проверьте локальные настройки BARBEROPT_\n")
     url = settings.database_url.get_secret_value()
-    if settings.environment != "local" or make_url(url).host not in {
+    local = settings.environment == "local" and make_url(url).host in {
         "127.0.0.1",
         "localhost",
         "::1",
-    }:
+    }
+    server_worker = (
+        settings.environment == "production"
+        and args.command in {"run-once", "dispatch"}
+        and args.allow_server
+    )
+    if not local and not server_worker:
         parser.exit(2, "для этой команды требуется локальная база PostgreSQL\n")
+    if args.command == "dispatch" and not 5 <= args.poll_seconds <= 60:
+        parser.exit(2, "интервал проверки очереди должен быть от 5 до 60 секунд\n")
+    if args.command == "dispatch" and args.enqueue_scheduled and args.connection_id:
+        parser.exit(2, "планировщик запускается для всех подключений\n")
     engine = create_database_engine(url)
     try:
         session_factory = sessionmaker(engine, expire_on_commit=False)
+        if args.command == "dispatch":
+            return dispatch(
+                session_factory,
+                profile_dir=args.profile_dir,
+                connection_id=args.connection_id,
+                server=server_worker,
+                once=args.once,
+                scheduled=args.enqueue_scheduled,
+                poll_seconds=args.poll_seconds,
+                max_jobs=args.max_jobs,
+            )
         if args.command == "run-once":
             output, exit_code = execute_browser_job(session_factory, args)
         else:
@@ -262,7 +303,8 @@ def main() -> int:
             "scope_conflict": "проект уже привязан к другому филиалу",
             "invalid_employee": "сотрудник не найден в организации",
             "invalid_identifier": "недопустимый внешний идентификатор",
-            "invalid_text": "недопустимое название услуги",
+            "invalid_text": "недопустимое название или заголовок",
+            "excel_employee_alias_conflict": "заголовок конфликтует с существующей привязкой",
         }.get(error.code, "не удалось сохранить сопоставление")
         parser.exit(2, message + "\n")
     except SQLAlchemyError:

@@ -1,12 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router";
 import type { Role } from "../auth";
-import { ControlError, getControl, requestSync, uploadExcel } from "./api";
+import { ControlError, getControl, previewExcel, requestSync, uploadExcel } from "./api";
 import type {
   Connection,
   ControlState,
+  CoverageState,
   DataState,
+  ExcelFormat,
+  ExcelPreview,
   ExcelResult,
   Job,
   Period,
@@ -31,6 +34,31 @@ const stateTitles: Record<string, string> = {
   complete: "полный снимок",
 };
 
+const fieldTitles: Record<string, string> = {
+  list: "перечень",
+  local: "сопоставленные записи",
+  details: "детали",
+  statuses: "статусы визитов",
+  cancellations: "отмены и удаления",
+};
+
+const previewTitles: Record<ExcelPreview["items"][number]["decision"], string> = {
+  matched: "найдено совпадение",
+  held: "нужна сверка",
+  conflict: "найдено расхождение",
+  create: "новая запись",
+  update: "обновление записи",
+};
+
+const previewReasons: Record<string, string> = {
+  employee_mapping_required: "нужно сопоставить заголовок с мастером",
+  visit_employee_unmapped: "требуется подтверждённая привязка мастера",
+  visit_id_missing: "в журнале отсутствует подтверждённое совпадение",
+  visit_match_ambiguous: "в журнале несколько совпадений",
+  visit_channel_conflict: "данные файла и журнала расходятся",
+  earlier_observation: "в приложении есть более свежие данные",
+};
+
 const jobTitles: Record<string, string> = {
   queued: "в очереди",
   running: "выполняется",
@@ -51,6 +79,10 @@ const errorTitles: Record<string, string> = {
   browser_unavailable: "локальный браузер недоступен",
   invalid_profile: "профиль браузера не настроен",
   lease_expired: "воркер не завершил задачу вовремя",
+  queue_expired: "задача просрочена в очереди",
+  import_failed: "не удалось сохранить результат",
+  connection_disabled: "подключение выключено",
+  unexpected_snapshot: "срез не соответствует заданию",
   incomplete_sections: "получены не все запрошенные разделы",
 };
 
@@ -62,20 +94,36 @@ function showDay(value: string) {
   return value.split("-").reverse().join(".");
 }
 
+function coverageText(data: CoverageState) {
+  if (data.availability === "partial" && data.state !== "partial") {
+    return "неполные данные по разделам";
+  }
+  const freshness = {
+    fresh: ", актуален",
+    stale: ", устарел",
+    unavailable: "",
+    partial: `, дней проверено: ${data.covered_days} из ${data.requested_days}`,
+  }[data.availability];
+  return stateTitles[data.state] + freshness;
+}
+
 function DataLine({ name, data }: { name: string; data: DataState }) {
   return (
     <>
       <dt>{name}</dt>
       <dd>
-        {stateTitles[data.state]}
-        {data.last_complete_at && (data.fresh ? ", актуален" : ", требует обновления")}
-        {data.state === "partial" && `, дней проверено: ${data.covered_days} из ${data.requested_days}`}
+        {coverageText(data)}
         {data.last_complete_at && <span className="control-detail">
-          последний полный снимок {showTime(data.last_complete_at)}
+          последний базовый снимок {showTime(data.last_complete_at)}
         </span>}
         {data.observed_at && data.observed_at !== data.last_complete_at && (
           <span className="control-detail">последняя проверка {showTime(data.observed_at)}</span>
         )}
+        {Object.entries(data.fields).map(([field, coverage]) => (
+          <span className="control-detail" key={field}>
+            {fieldTitles[field] ?? field} · {coverageText(coverage)}
+          </span>
+        ))}
       </dd>
     </>
   );
@@ -120,6 +168,47 @@ function excelMessage(result: ExcelResult): string {
   return held ? `${title}. строк на сверку: ${held}` : title;
 }
 
+interface CheckedExcel {
+  file: File;
+  format: ExcelFormat;
+  period: Period;
+  report: ExcelPreview;
+}
+
+function PreviewReport({ report, branch }: { report: ExcelPreview; branch: string }) {
+  return (
+    <>
+      <p role="status">проверка файла завершена. строк проверено: {report.candidates}</p>
+      <p>филиал {branch}</p>
+      {report.covered_days !== null && report.missing_days !== null && (
+        <p>дней в файле {report.covered_days}, пропущено в выбранном периоде {report.missing_days}</p>
+      )}
+      <dl className="control-data">
+        <dt>совпадения</dt><dd>{report.matched}</dd>
+        <dt>на сверку</dt><dd>{report.held}</dd>
+        <dt>расхождения</dt><dd>{report.conflicts}</dd>
+        <dt>планируется создать</dt><dd>{report.would_create}</dd>
+        <dt>планируется обновить</dt><dd>{report.would_update}</dd>
+      </dl>
+      {report.items.length > 0 && (
+        <details>
+          <summary>строки проверки</summary>
+          <ul className="control-history">
+            {report.items.map((item) => (
+              <li key={item.row}>
+                {item.row} · {previewTitles[item.decision]}
+                {item.reason && previewReasons[item.reason] && (
+                  <span className="control-detail">{previewReasons[item.reason]}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </>
+  );
+}
+
 function requestError(error: unknown, fallback: string): string {
   if (!(error instanceof ControlError)) return fallback;
   if (error.status === 403 || error.status === 404) return "подключение недоступно";
@@ -142,36 +231,40 @@ function ConnectionPanel({
   onExpired: () => void;
 }) {
   const [mode, setMode] = useState<SyncMode>("morning");
-  const [pending, setPending] = useState<"sync" | "excel" | null>(null);
+  const [pending, setPending] = useState<"sync" | "preview" | "excel" | null>(null);
+  const [preview, setPreview] = useState<CheckedExcel | null>(null);
+  const excelForm = useRef<HTMLFormElement>(null);
   const [message, setMessage] = useState("");
   const [failure, setFailure] = useState("");
 
-  async function submit(action: "sync" | "excel", execute: () => Promise<string>) {
+  const controlsDisabled = !connection.enabled || pending !== null;
+
+  async function submit(action: "sync" | "preview" | "excel", execute: () => Promise<string>) {
     if (pending) return;
     setMessage("");
     setFailure("");
     setPending(action);
     try {
       setMessage(await execute());
-      reload();
+      if (action !== "preview") reload();
     } catch (error) {
       if (error instanceof ControlError && error.status === 401) {
         onExpired();
       } else {
-        setFailure(requestError(error, action === "excel"
-          ? "проверьте выгрузку Excel и период"
-          : "не удалось запросить синхронизацию"));
+        setFailure(requestError(error, action === "sync"
+          ? "не удалось запросить синхронизацию"
+          : "проверьте выгрузку Excel и период"));
       }
     } finally {
       setPending(null);
     }
   }
 
-  async function sendExcel(event: FormEvent<HTMLFormElement>) {
+  async function checkExcel(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending) return;
-    const form = event.currentTarget;
-    const values = new FormData(form);
+    if (controlsDisabled) return;
+    setPreview(null);
+    const values = new FormData(event.currentTarget);
     const file = values.get("file");
     const format = file instanceof File ? file.name.toLowerCase().split(".").pop() : null;
     if (!(file instanceof File) || !file.size || (format !== "xls" && format !== "xlsx")) {
@@ -185,12 +278,25 @@ function ConnectionPanel({
       return;
     }
 
+    const uploadPeriod = {
+      start_date: String(values.get("start_date")),
+      end_date: String(values.get("end_date")),
+    };
+    await submit("preview", async () => {
+      const report = await previewExcel(connection.id, file, format, uploadPeriod);
+      setPreview({ file, format, period: uploadPeriod, report });
+      return "";
+    });
+  }
+
+  async function applyExcel() {
+    if (!preview || controlsDisabled) return;
     await submit("excel", async () => {
-      const result = await uploadExcel(connection.id, file, format, {
-        start_date: String(values.get("start_date")),
-        end_date: String(values.get("end_date")),
-      });
-      if (result.status !== "error") form.reset();
+      const result = await uploadExcel(connection.id, preview.file, preview.format, preview.period);
+      if (result.status !== "error") {
+        setPreview(null);
+        excelForm.current?.reset();
+      }
       return excelMessage(result);
     });
   }
@@ -202,16 +308,28 @@ function ConnectionPanel({
       <p>{connection.enabled ? "подключение активно" : "подключение отключено"}</p>
       {connection.authorization_required && (
         <p role="status">
-          нужен повторный вход в DIKIDI. войдите вручную в настроенном профиле воркера и запросите обновление.
+          {connection.authorization_issue === "access_denied"
+            ? "в DIKIDI недостаточно прав на филиал. после восстановления доступа запросите обновление."
+            : "нужен повторный вход в DIKIDI. войдите вручную в настроенном профиле воркера и запросите обновление."}
         </p>
       )}
       <dl className="control-data">
-        <dt>последняя успешная синхронизация</dt>
+        <dt>последняя проверка сессии DIKIDI</dt>
+        <dd>{connection.last_authorized_at ? showTime(connection.last_authorized_at) : "ожидает подтверждения"}</dd>
+        <dt>последняя попытка</dt>
+        <dd>{connection.last_attempted_at ? showTime(connection.last_attempted_at) : "ещё не было"}</dd>
+        <dt>последнее завершение задачи</dt>
+        <dd>{connection.last_completed_at ? showTime(connection.last_completed_at) : "ещё не было"}</dd>
+        <dt>последняя полная обработка запроса</dt>
         <dd>{connection.last_success_at ? showTime(connection.last_success_at) : "ещё не было"}</dd>
         <dt>время запуска, МСК</dt>
         <dd>утро {connection.morning_time}, вечер {connection.evening_time ?? "не задан"}</dd>
+        <DataLine name="сотрудники" data={connection.employees} />
         <DataLine name="график" data={connection.schedule} />
+        <DataLine name="каталог услуг" data={connection.services} />
         <DataLine name="записи" data={connection.visits} />
+        <dt>расхождения на сверку за выбранную дату</dt>
+        <dd>{connection.review_count}</dd>
       </dl>
       <JobHistory jobs={connection.jobs} />
       <form className="control-form" onSubmit={(event) => {
@@ -229,27 +347,36 @@ function ConnectionPanel({
             <option value="evening">{modeTitles.evening}</option>
           </select>
         </label>
-        <button type="submit" disabled={!connection.enabled || pending !== null}>
+        <button type="submit" disabled={controlsDisabled}>
           {pending === "sync" ? "отправляем…" : "запросить обновление"}
         </button>
       </form>
-      <form className="control-form" onSubmit={sendExcel}>
+      <form ref={excelForm} className="control-form" onSubmit={checkExcel} onChange={() => setPreview(null)}>
         <h3>резервный импорт Excel</h3>
+        {connection.excel_recommended && <p>для сверки записей доступна выгрузка Excel</p>}
         <label>
           начало периода
-          <input type="date" name="start_date" defaultValue={period.start_date} required />
+          <input type="date" name="start_date" defaultValue={period.start_date} disabled={controlsDisabled} required />
         </label>
         <label>
           конец периода
-          <input type="date" name="end_date" defaultValue={period.end_date} required />
+          <input type="date" name="end_date" defaultValue={period.end_date} disabled={controlsDisabled} required />
         </label>
         <label>
           выгрузка XLS или XLSX
-          <input type="file" name="file" accept=".xls,.xlsx" required />
+          <input type="file" name="file" accept=".xls,.xlsx" disabled={controlsDisabled} required />
         </label>
-        <button type="submit" disabled={!connection.enabled || pending !== null}>
-          {pending === "excel" ? "проверяем файл…" : "загрузить и проверить"}
+        <button type="submit" disabled={controlsDisabled}>
+          {pending === "preview" ? "проверяем файл…" : "проверить файл"}
         </button>
+        {preview && (
+          <>
+            <PreviewReport report={preview.report} branch={connection.branch_name} />
+            <button type="button" onClick={applyExcel} disabled={controlsDisabled}>
+              {pending === "excel" ? "импортируем…" : "подтвердить импорт"}
+            </button>
+          </>
+        )}
       </form>
       {message && <p role="status">{message}</p>}
       {failure && <p className="error" role="alert">{failure}</p>}

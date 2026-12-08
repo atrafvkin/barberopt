@@ -5,13 +5,18 @@ export interface Period {
   end_date: string;
 }
 
-export interface DataState {
+export interface CoverageState {
   state: "absent" | "partial" | "empty" | "complete";
   observed_at: string | null;
   last_complete_at: string | null;
   covered_days: number;
   requested_days: number;
   fresh: boolean;
+  availability: "fresh" | "stale" | "partial" | "unavailable";
+}
+
+export interface DataState extends CoverageState {
+  fields: Record<string, CoverageState>;
 }
 
 interface JobEvent {
@@ -38,11 +43,19 @@ export interface Connection {
   branch_name: string;
   enabled: boolean;
   authorization_required: boolean;
+  authorization_issue: "auth_required" | "access_denied" | null;
   morning_time: string;
   evening_time: string | null;
+  last_attempted_at: string | null;
+  last_completed_at: string | null;
+  last_authorized_at: string | null;
   last_success_at: string | null;
+  employees: DataState;
   schedule: DataState;
+  services: DataState;
   visits: DataState;
+  review_count: number;
+  excel_recommended: boolean;
   jobs: Job[];
 }
 
@@ -62,6 +75,21 @@ export interface ExcelResult {
   counts: Record<string, number>;
   section_quality: Record<string, string>;
 }
+
+export interface ExcelPreview {
+  candidates: number;
+  matched: number;
+  held: number;
+  conflicts: number;
+  would_create: number;
+  would_update: number;
+  reasons: Record<string, number>;
+  covered_days: number | null;
+  missing_days: number | null;
+  items: { row: string; decision: "matched" | "held" | "conflict" | "create" | "update"; reason: string | null }[];
+}
+
+export type ExcelFormat = "xls" | "xlsx";
 
 export class ControlError extends Error {
   constructor(public readonly status: number, public readonly code: string) {
@@ -106,11 +134,19 @@ export function requestSync(id: string, mode: SyncMode) {
   });
 }
 
-export function uploadExcel(id: string, file: File, format: "xls" | "xlsx", period: Period) {
+function sendExcel<T>(id: string, path: string, file: File, format: ExcelFormat, period: Period) {
   const query = new URLSearchParams({ format, ...period });
-  return request<ExcelResult>(`/${encodeURIComponent(id)}/excel?${query}`, {
+  return request<T>(`/${encodeURIComponent(id)}/excel${path}?${query}`, {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body: file,
   });
+}
+
+export function previewExcel(id: string, file: File, format: ExcelFormat, period: Period) {
+  return sendExcel<ExcelPreview>(id, "/preview", file, format, period);
+}
+
+export function uploadExcel(id: string, file: File, format: ExcelFormat, period: Period) {
+  return sendExcel<ExcelResult>(id, "", file, format, period);
 }
