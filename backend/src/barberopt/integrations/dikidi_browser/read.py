@@ -64,7 +64,7 @@ STAFF_OPTIONS = (
     '.sch_filter ul.dropdown-menu.inner .option-item[data-value^="item master "]'
 )
 SCHEDULE_MONTH = ".sch_months--val"
-SCHEDULE_ROW = ".sch_sheet--row:visible"
+SCHEDULE_ROW = ".sch_sheet--row"
 JOURNAL = ".journal458[data-datetime]"
 RECORD = ".journal458-record"
 DIALOG = ".modal.journal-record"
@@ -102,13 +102,13 @@ SINGLE_STAFF_GRID_JS = r"""({id, previousRows}) => {
     const selected = [...document.querySelectorAll('.sch_filter select option:checked')]
         .filter(e => e.value.startsWith('item master '));
     const rows = [...document.querySelectorAll('.sch_sheet--row')]
-        .filter(e => e.getClientRects().length > 0);
+        .filter(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible');
     return selected.length === 1 && selected[0].value === 'item master ' + id
-        && rows.length === 1 && (previousRows.length > 1 || !previousRows.includes(rows[0]));
+        && rows.length === 1 && !previousRows.includes(rows[0]);
 }"""
 
 MONTH_GRID_REFRESH_JS = r"""({previousRows, previousCaption, count}) => {
-    const visible = el => el.getClientRects().length > 0;
+    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
     const heading = document.querySelector('.sch_months--val');
     if (!heading || heading.innerText.trim() === previousCaption) return false;
     const days = [...document.querySelectorAll('.sch_day--number')].filter(visible);
@@ -122,7 +122,7 @@ MONTH_GRID_REFRESH_JS = r"""({previousRows, previousCaption, count}) => {
 }"""
 
 SCHEDULE_ROWS_JS = r"""() => {
-    const visible = el => el.getClientRects().length > 0;
+    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
     const days = [...document.querySelectorAll('.sch_day--number')]
         .filter(visible).map(el => el.innerText.trim());
     const rows = [...document.querySelectorAll('.sch_sheet--row')].filter(visible);
@@ -130,15 +130,18 @@ SCHEDULE_ROWS_JS = r"""() => {
         [...rows[0].children].filter(el => el.classList.contains('sch_sheet--cell')) : [];
     return {
         days,
-        cells: cells.map(cell => ({
-            working: cell.classList.contains('sch_sheet--cell-working'),
-            off: /^(выходной|нерабочий день)$/i.test((cell.getAttribute('aria-label') ||
-                cell.getAttribute('title') || '').trim()),
-            starts: [...cell.querySelectorAll('.sch_sheet--work_from')]
-                .filter(visible).map(el => el.innerText.trim()),
-            ends: [...cell.querySelectorAll('.sch_sheet--work_to')]
-                .filter(visible).map(el => el.innerText.trim()),
-        })),
+        cells: cells.map(cell => {
+            if (!visible(cell)) return {working: false, off: false, starts: [], ends: []};
+            return {
+                working: cell.classList.contains('sch_sheet--cell-working'),
+                off: /^(выходной|нерабочий день)$/i.test((cell.getAttribute('aria-label') ||
+                    cell.getAttribute('title') || '').trim()),
+                starts: [...cell.querySelectorAll('.sch_sheet--work_from')]
+                    .filter(visible).map(el => el.innerText.trim()),
+                ends: [...cell.querySelectorAll('.sch_sheet--work_to')]
+                    .filter(visible).map(el => el.innerText.trim()),
+            };
+        }),
     };
 }"""
 
@@ -152,9 +155,10 @@ CARD_JS = r"""cards => cards.map(card => ({
 }))"""
 
 JOURNAL_DATE_JS = r"""({date, day, month}) => {
+    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
     const journal = document.querySelector('.journal458[data-datetime]');
     const caption = journal?.querySelector('.journal458-calendar-date');
-    if (!caption?.getClientRects().length) return false;
+    if (!caption || !visible(caption)) return false;
     const match = caption.innerText.trim().match(/(?:^|,\s*)(\d{1,2})\s+([а-яё]+)$/i);
     if (!match || Number(match[1]) !== day || match[2].toLowerCase() !== month) return false;
 
@@ -165,12 +169,12 @@ JOURNAL_DATE_JS = r"""({date, day, month}) => {
     if (active !== date) return false;
 
     const cards = [...journal.querySelectorAll('.journal458-record:has(.journal458-record-service)')]
-        .filter(el => el.getClientRects().length > 0);
+        .filter(visible);
     return cards.every(card => card.getAttribute('data-date')?.slice(0, 10) === date);
 }"""
 
 DETAIL_JS = r"""(dialog, recordId) => {
-    const visible = el => el.getClientRects().length > 0;
+    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
     if (dialog.closest('[aria-busy="true"]')) return null;
     const markers = [...dialog.querySelectorAll('.sms-status[data-record-id]')].filter(visible);
     if (markers.length !== 1 || markers[0].getAttribute('data-record-id') !== recordId) return null;
@@ -188,6 +192,7 @@ DETAIL_JS = r"""(dialog, recordId) => {
         .filter(visible).map(item => {
             const price = item.querySelector(".info-price input[name$='[price]']");
             const cost = item.querySelector(".info-cost input[name$='[cost]']");
+            const costHidden = Boolean(cost && !visible(cost));
             const discount = item.querySelector(".info-discount-sum input");
             const label = item.querySelector(".service-select .filter-option")
                 || item.querySelector(".service-select button.dropdown-toggle");
@@ -195,7 +200,8 @@ DETAIL_JS = r"""(dialog, recordId) => {
                 id: item.getAttribute("data-service-id"),
                 name: label && visible(label) ? label.innerText.trim() : null,
                 price: price && visible(price) ? price.value : null,
-                cost: cost && visible(cost) ? cost.value : null,
+                cost: cost && !costHidden ? cost.value : null,
+                costHidden,
                 discount: discount && visible(discount) ? discount.value : null,
             };
         });
@@ -204,7 +210,7 @@ DETAIL_JS = r"""(dialog, recordId) => {
         lines,
         rowCount: rows.length,
         servicesReady: Boolean(section?.matches('.services.clearfix') &&
-            !section.closest('[aria-busy="true"]') && !outside),
+            !section.closest('[aria-busy="true"]') && !outside && !lines.some(line => line.costHidden)),
     };
 }"""
 
@@ -399,7 +405,7 @@ def select_employee(
 ) -> bool:
     previous = page.evaluate(STAFF_SELECTION_JS)
     if roster_count == 1 and previous == [employee_id]:
-        return page.locator(SCHEDULE_ROW).count() == 1
+        return page.locator(f"{SCHEDULE_ROW}:visible").count() == 1
     menu = page.locator(SCHEDULE_FILTER)
     if roster_count > 1 and previous == [employee_id]:
         if menu.get_attribute("aria-expanded", timeout=timeout()) != "true":
@@ -416,7 +422,7 @@ def select_employee(
                     const checked = [...document.querySelectorAll('.sch_filter select option:checked')]
                         .filter(e => e.value.startsWith('item master '));
                     const rows = [...document.querySelectorAll('.sch_sheet--row')]
-                        .filter(e => e.getClientRects().length > 0);
+                        .filter(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible');
                     return checked.length === count && rows.length === count;
                 }""",
                 arg=roster_count,

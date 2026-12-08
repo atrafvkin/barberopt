@@ -255,6 +255,27 @@ def test_filter_binds_calendar_to_checked_numeric_identity(local_page):
     assert limited.evidence[0].list_complete is False
 
 
+@pytest.mark.parametrize("redraw", [True, False])
+def test_first_staff_filter_waits_for_replacement_of_the_last_old_row(
+    local_page, redraw
+):
+    replace_grid = "setTimeout(() => draw(active), 500);" if redraw else ""
+    early_filter = SCHEDULE_HTML.replace(
+        "setTimeout(() => draw(active), 60);",
+        "sheet.firstElementChild.hidden = true; " + replace_grid,
+    )
+    local_page.set_content(early_filter)
+    result = read.schedule(local_page, DAY, DAY, lambda: 1_500, max_employees=1)
+    assert result.state == "partial"
+    if redraw:
+        (day,) = result.rows
+        assert day.employee_external_id == "101"
+        assert day.intervals[0].starts_at.hour == 9
+    else:
+        assert not result.rows
+        assert result.evidence[0].details_complete is False
+
+
 def test_staff_switch_holds_previous_row_until_new_selection_is_rendered(local_page):
     stale = SCHEDULE_HTML.replace(
         "setTimeout(() => draw(active), 60);",
@@ -451,6 +472,24 @@ def test_journal_keeps_real_hidden_service_position_incomplete(local_page):
     (visit,) = result.rows
     assert len(visit.services) == 1 and visit.services[0].external_id == "501"
     assert visit.services_complete is False and visit.amount_minor is None
+
+
+def test_journal_leaves_css_hidden_total_unobserved(local_page):
+    html = (
+        JOURNAL_HTML.replace(
+            'name="services[0][cost]" value="300,75"',
+            'name="services[0][cost]" value="777,99" style="visibility:hidden"',
+        )
+        + "<script>document.querySelector('[data-record-id=\"302\"]').remove();</script>"
+    )
+    local_page.set_content(html)
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000)
+    (visit,) = result.rows
+    assert visit.services[0].price_minor == 30_075
+    assert visit.services[0].amount_minor is None
+    assert visit.amount_minor is None
+    assert visit.services_complete is False
+    assert result.evidence[0].details_complete is False
 
 
 def test_journal_keeps_line_prices_costs_and_discounts_separate(local_page):
