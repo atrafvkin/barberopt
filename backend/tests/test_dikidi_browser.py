@@ -328,3 +328,38 @@ def test_collect_measured_returns_only_observed_fields(
     assert 0 < result.metrics.mean_tree_rss_bytes <= result.metrics.peak_tree_rss_bytes
     assert result.metrics.observation_bytes > 0
     print(json.dumps(asdict(result.metrics)))
+
+
+def test_manual_login_wait_checks_browser_before_using_navigation_url(
+    tmp_path, monkeypatch, capsys
+):
+    from barberopt.integrations.dikidi_browser import __main__ as cli
+
+    class FakeTab:
+        url = f"{ORIGIN}/ru/login/"
+
+        def goto(self, url, *, wait_until):
+            assert url == company_url("schedule", "91")
+
+        def bring_to_front(self):
+            pass
+
+        def locator(self, selector):
+            assert selector == ".sch_frame"
+            return self
+
+        def is_visible(self):
+            self.url = company_url("schedule", "91")
+            return True
+
+    class FakeContext:
+        pages = (FakeTab(),)
+
+    @contextmanager
+    def fixture_browser(profile_dir, *, headless, timeout_ms):
+        assert not headless
+        yield FakeContext()
+
+    monkeypatch.setattr(cli, "open_browser", fixture_browser)
+    cli.manual_login("91", tmp_path, 5)
+    assert "авторизация для пилотного графика подтверждена" in capsys.readouterr().out

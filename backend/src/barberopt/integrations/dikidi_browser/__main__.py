@@ -25,29 +25,28 @@ def manual_login(project_id: str, profile_dir: Path, wait_seconds: int) -> None:
         page = context.pages[0] if context.pages else context.new_page()
         page.goto(url, wait_until="domcontentloaded")
         page.bring_to_front()
-        if not any(
-            matches_company(tab.url, "schedule", project_id)
-            and tab.locator(SECTION_LANDMARKS["schedule"]).is_visible()
-            for tab in context.pages
-        ):
-            print(
-                "открылось отдельное окно chromium. выполните вход в DIKIDI вручную "
-                "и откройте график пилотного филиала в этом окне.",
-                flush=True,
-            )
 
         deadline = time.monotonic() + wait_seconds
+        prompted = False
         while time.monotonic() < deadline:
             pages = context.pages
             if not pages:
                 break
             for tab in pages:
-                if (
-                    matches_company(tab.url, "schedule", project_id)
-                    and tab.locator(SECTION_LANDMARKS["schedule"]).is_visible()
-                ):
+                # The locator makes a browser round trip so navigation events
+                # update the URL before we use it to check the selected branch.
+                if tab.locator(
+                    SECTION_LANDMARKS["schedule"]
+                ).is_visible() and matches_company(tab.url, "schedule", project_id):
                     print("авторизация для пилотного графика подтверждена.", flush=True)
                     return
+            if not prompted:
+                print(
+                    "открылось отдельное окно chromium. выполните вход в DIKIDI вручную "
+                    "и откройте график пилотного филиала в этом окне.",
+                    flush=True,
+                )
+                prompted = True
             time.sleep(0.5)
         raise BrowserAuthRequired()
 
