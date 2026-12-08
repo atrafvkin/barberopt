@@ -4,7 +4,7 @@ import stat
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qs, urlsplit
 
 if TYPE_CHECKING:
@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from playwright.sync_api import BrowserContext, Page
 
 ORIGIN = "https://dikidi.ru"
+DIKIDI_HOSTS = {"dikidi.ru", "www.dikidi.ru", "auth.dikidi.ru"}
 PROFILE_MARKER = ".barberopt-dikidi-profile-v1"
 PROFILE_LOCK = ".barberopt-dikidi.lock"
 SECTION_PATHS = {
@@ -38,8 +39,11 @@ class BrowserWorkerError(RuntimeError):
 
 
 class BrowserAuthRequired(BrowserWorkerError):
-    def __init__(self) -> None:
+    def __init__(
+        self, reason: Literal["sign_in", "challenge", "unauthorized"] = "sign_in"
+    ) -> None:
         super().__init__("auth_required")
+        self.reason = reason
 
 
 class BrowserTemporaryError(BrowserWorkerError):
@@ -64,24 +68,49 @@ def matches_company(url: str, section: str, project_id: str) -> bool:
     )
 
 
-def is_sign_in(page: "Page") -> bool:
+def auth_reason(page: "Page") -> Literal["sign_in", "challenge"] | None:
     url = urlsplit(page.url)
-    label = url.path.casefold()
-    return url.hostname in {"dikidi.ru", "www.dikidi.ru", "auth.dikidi.ru"} and (
-        any(
-            segment in {"auth", "authorization", "login", "signin", "sign-in"}
-            for segment in label.split("/")
-        )
+    if url.hostname not in DIKIDI_HOSTS:
+        return None
+    segments = set(url.path.casefold().split("/"))
+    if (
+        segments & {"challenge", "captcha", "verify", "2fa"}
         or page.locator(
-            'input[type="password"]:visible, input[autocomplete="one-time-code"]:visible, '
-            'iframe[src*="captcha"]:visible'
+            'input[autocomplete="one-time-code"]:visible, iframe[src*="captcha" i]:visible'
         ).count()
-        > 0
+        or page.get_by_role(
+            "heading",
+            name=re.compile(
+                r"^(проверка безопасности|код подтверждения)$", re.IGNORECASE
+            ),
+        ).count()
+    ):
+        return "challenge"
+    if (
+        segments & {"auth", "authorization", "login", "signin", "sign-in"}
+        or page.locator('input[type="password"]:visible').count()
         or page.get_by_role(
             "heading",
             name=re.compile(r"^(авторизация|вход|войти в dikidi)$", re.IGNORECASE),
         ).count()
-        > 0
+    ):
+        return "sign_in"
+    return None
+
+
+def is_sign_in(page: "Page") -> bool:
+    return auth_reason(page) is not None
+
+
+def is_access_denied(page: "Page") -> bool:
+    return urlsplit(page.url).hostname in DIKIDI_HOSTS and bool(
+        page.get_by_role(
+            "heading",
+            name=re.compile(
+                r"^(доступ запрещ[её]н|доступ ограничен|недостаточно прав|нет доступа к проекту)$",
+                re.IGNORECASE,
+            ),
+        ).count()
     )
 
 

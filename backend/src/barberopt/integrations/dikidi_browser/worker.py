@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable, Collection
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
 from time import monotonic
@@ -21,8 +21,9 @@ from .session import (
     BrowserAuthRequired,
     BrowserTemporaryError,
     BrowserWorkerError,
+    auth_reason,
     company_url,
-    is_sign_in,
+    is_access_denied,
     matches_company,
     open_browser,
 )
@@ -50,28 +51,29 @@ def open_section(
         wait_until="domcontentloaded",
         timeout=timeout(),
     )
-    if (response and response.status == 401) or is_sign_in(page):
-        raise BrowserAuthRequired()
+    reason = auth_reason(page)
+    if reason or (response and response.status == 401):
+        raise BrowserAuthRequired(reason or "unauthorized")
     if response and response.status in {408, 429, 500, 502, 503, 504}:
         raise BrowserTemporaryError("page_unavailable")
-    if response and response.status == 403:
-        if is_sign_in(page):
-            raise BrowserAuthRequired()
+    if (response and response.status in {403, 404}) or is_access_denied(page):
+        raise BrowserWorkerError("access_denied")
+    if not matches_company(page.url, section, project_id):
         raise BrowserWorkerError("access_denied")
     try:
         page.locator(SECTION_LANDMARKS[section]).wait_for(
             state="visible", timeout=timeout()
         )
     except PlaywrightTimeout:
-        if is_sign_in(page):
-            raise BrowserAuthRequired() from None
-        if not matches_company(page.url, section, project_id):
+        if reason := auth_reason(page):
+            raise BrowserAuthRequired(reason) from None
+        if not matches_company(page.url, section, project_id) or is_access_denied(page):
             raise BrowserWorkerError("access_denied") from None
         return False
 
-    if not matches_company(page.url, section, project_id):
-        if is_sign_in(page):
-            raise BrowserAuthRequired()
+    if reason := auth_reason(page):
+        raise BrowserAuthRequired(reason)
+    if not matches_company(page.url, section, project_id) or is_access_denied(page):
         raise BrowserWorkerError("access_denied")
     return True
 
@@ -111,18 +113,24 @@ def collect_measured(
         return min(remaining, 15_000)
 
     values: dict[str, Section] = {}
+    elapsed: dict[str, float] = {}
+    detail_times: list[float] = []
     branch = None
     opened = False
+    launching_at = monotonic()
     with (
         BrowserMeter() as meter,
         open_browser(Path(profile_dir), headless=True, timeout_ms=timeout()) as context,
     ):
+        browser_start = monotonic() - launching_at
         page = context.pages[0] if context.pages else context.new_page()
         for section in ("employees", "services", "schedule", "visits"):
             if section not in sections:
                 continue
+            section_start = monotonic()
             if not open_section(page, section, project_id, timeout):
                 values[section] = Section("partial")
+                elapsed[section] = monotonic() - section_start
                 continue
             opened = True
             if branch is None:
@@ -147,7 +155,9 @@ def collect_measured(
                     end_date,
                     timeout,
                     max_visits=max_visits,
+                    on_detail_time=detail_times.append,
                 )
+            elapsed[section] = monotonic() - section_start
     if not opened:
         raise BrowserWorkerError("layout_changed")
 
@@ -163,7 +173,16 @@ def collect_measured(
             asdict(observation), default=str, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
     )
-    return BrowserResult(observation, meter.result(1, observation_size))
+    metrics = replace(
+        meter.result(1, observation_size),
+        browser_start_seconds=round(browser_start, 2),
+        employees_seconds=round(elapsed.get("employees", 0), 2),
+        services_seconds=round(elapsed.get("services", 0), 2),
+        schedule_seconds=round(elapsed.get("schedule", 0), 2),
+        journal_seconds=round(elapsed.get("visits", 0), 2),
+        journal_cards_seconds=round(sum(detail_times), 2),
+    )
+    return BrowserResult(observation, metrics)
 
 
 def collect(

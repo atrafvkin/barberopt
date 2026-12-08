@@ -12,6 +12,7 @@ from .session import (
     SECTION_LANDMARKS,
     BrowserAuthRequired,
     BrowserWorkerError,
+    auth_reason,
     company_url,
     matches_company,
     open_browser,
@@ -35,9 +36,11 @@ def manual_login(project_id: str, profile_dir: Path, wait_seconds: int) -> None:
             for tab in pages:
                 # The locator makes a browser round trip so navigation events
                 # update the URL before we use it to check the selected branch.
-                if tab.locator(
-                    SECTION_LANDMARKS["schedule"]
-                ).is_visible() and matches_company(tab.url, "schedule", project_id):
+                if (
+                    tab.locator(SECTION_LANDMARKS["schedule"]).is_visible()
+                    and matches_company(tab.url, "schedule", project_id)
+                    and auth_reason(tab) is None
+                ):
                     print("авторизация для пилотного графика подтверждена.", flush=True)
                     return
             if not prompted:
@@ -62,19 +65,34 @@ def smoke(options: argparse.Namespace) -> None:
         max_visits=options.max_visits,
     )
     observation = result.observation
-    sections = {
-        section: {
-            "state": getattr(observation, section).state,
-            "rows": len(getattr(observation, section).rows),
+    sections = {}
+    for name in options.sections:
+        section = getattr(observation, name)
+        evidence = section.evidence
+        sections[name] = {
+            "state": section.state,
+            "rows": len(section.rows),
+            "scoped_days": sum(day.scope_confirmed for day in evidence),
+            "complete_list_days": sum(day.list_complete is True for day in evidence),
+            "complete_detail_days": sum(
+                day.details_complete is True for day in evidence
+            ),
+            "complete_status_days": sum(
+                day.statuses_complete is True for day in evidence
+            ),
+            "cancellation_coverage_days": sum(
+                day.cancellations_covered is True for day in evidence
+            ),
         }
-        for section in options.sections
-    }
     print(
         json.dumps(
             {
                 "sections": sections,
                 "work_intervals": sum(
                     len(day.intervals) for day in observation.schedule.rows
+                ),
+                "unknown_schedule_days": sum(
+                    not day.complete for day in observation.schedule.rows
                 ),
                 "explicit_days_off": sum(
                     day.day_off for day in observation.schedule.rows
@@ -88,6 +106,22 @@ def smoke(options: argparse.Namespace) -> None:
                 ),
                 "visits_with_service_lines": sum(
                     bool(visit.services) for visit in observation.visits.rows
+                ),
+                "visits_with_complete_composition": sum(
+                    visit.services_complete is True for visit in observation.visits.rows
+                ),
+                "visits_with_explicit_status": sum(
+                    visit.status_observed is True for visit in observation.visits.rows
+                ),
+                "visits_with_proven_fulfillment": sum(
+                    visit.services_fulfilled is True
+                    for visit in observation.visits.rows
+                ),
+                "visits_with_quoted_amount": sum(
+                    visit.amount_minor is not None for visit in observation.visits.rows
+                ),
+                "visits_with_multiple_service_lines": sum(
+                    len(visit.services) > 1 for visit in observation.visits.rows
                 ),
                 "catalog_camouflage_rows": sum(
                     bool(

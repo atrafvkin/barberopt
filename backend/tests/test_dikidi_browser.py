@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -9,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from barberopt.integrations.dikidi_browser import (
+    BrowserAuthRequired,
     BrowserTemporaryError,
     BrowserWorkerError,
     read,
@@ -55,6 +58,31 @@ def test_profile_is_exclusive_and_refuses_existing_unmarked_directories(tmp_path
         pytest.fail("browser profile was created inside a repository")
 
 
+def test_profile_lock_applies_to_a_separate_process(tmp_path):
+    profile = tmp_path / "separate-process"
+    attempt = """
+from pathlib import Path
+import sys
+from barberopt.integrations.dikidi_browser.session import BrowserWorkerError, locked_profile
+
+try:
+    with locked_profile(Path(sys.argv[1])):
+        sys.exit(3)
+except BrowserWorkerError as error:
+    print(error.code)
+"""
+    with locked_profile(profile):
+        child = subprocess.run(
+            [sys.executable, "-c", attempt, str(profile)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    assert child.stdout.strip() == "profile_busy"
+    assert not child.stderr
+
+
 def test_navigation_is_scoped_to_exact_project_and_owner_section():
     url = company_url("schedule", "91")
     assert matches_company(url, "schedule", "91")
@@ -93,6 +121,23 @@ def test_schedule_requires_time_pairs_and_explicit_empty_days():
     assert not empty_cell.complete and not empty_cell.day_off
     explicit = read.schedule_day("11", DAY, {"working": False, "off": True})
     assert explicit.complete and explicit.day_off
+    conflicting = read.schedule_day(
+        "11",
+        DAY,
+        {"working": False, "off": True, "starts": ["9:30"], "ends": ["16:00"]},
+    )
+    overlap = read.schedule_day(
+        "11",
+        DAY,
+        {
+            "working": True,
+            "off": False,
+            "starts": ["9:30", "10:00"],
+            "ends": ["11:00", "17:00"],
+        },
+    )
+    assert not conflicting.complete and not conflicting.day_off
+    assert not overlap.complete and not overlap.intervals
 
 
 @pytest.fixture
@@ -206,6 +251,33 @@ def test_filter_binds_calendar_to_checked_numeric_identity(local_page):
     ] == [("101", 9), ("102", 11)]
     limited = read.schedule(local_page, DAY, DAY, lambda: 3_000, max_employees=1)
     assert limited.state == "partial" and len(limited.rows) == 1
+    assert limited.evidence[0].scope_confirmed
+    assert limited.evidence[0].list_complete is False
+
+
+def test_staff_switch_holds_previous_row_until_new_selection_is_rendered(local_page):
+    stale = SCHEDULE_HTML.replace(
+        "setTimeout(() => draw(active), 60);",
+        "if (!active.includes('102')) setTimeout(() => draw(active), 60);",
+    )
+    local_page.set_content(stale)
+    result = read.schedule(local_page, DAY, DAY, lambda: 450)
+    assert result.state == "partial"
+    assert [row.employee_external_id for row in result.rows] == ["101"]
+    assert result.evidence[0].list_complete is False
+
+
+def test_scheduled_rows_for_visible_filter_do_not_claim_other_staff(local_page):
+    filtered = SCHEDULE_HTML.replace(
+        '<div class="option-item" data-value="item master 102">',
+        '<div class="option-item" data-value="item master 102" hidden>',
+    )
+    local_page.set_content(filtered)
+    result = read.schedule(local_page, DAY, DAY, lambda: 3_000)
+    assert result.state == "partial"
+    assert [row.employee_external_id for row in result.rows] == ["101"]
+    assert result.evidence[0].list_complete is False
+    assert result.evidence[0].details_complete is True
 
 
 @pytest.mark.parametrize("redraw", [True, False])
@@ -274,6 +346,7 @@ JOURNAL_HTML = """
           <div class="info-cost"><input name="services[0][cost]" value="300,75"></div>
         </div>
       </div>
+      <div class="services" hidden><div class="service-item">шаблон</div></div>
       <input name="client" value="synthetic-private-name">
     </div>
     <script>
@@ -311,8 +384,137 @@ def test_visible_journal_uses_selected_status_and_omits_customer_fields(local_pa
     )
     assert result.rows[0].amount_minor == 30_075
     assert result.rows[0].services[0].external_id == "501"
+    assert result.rows[0].services[0].amount_minor == 30_075
+    assert result.rows[0].services[0].quantity is None
+    assert result.rows[0].services[0].price_basis is None
     assert [row.services_complete for row in result.rows] == [True, False]
+    assert [row.status_observed for row in result.rows] == [False, True]
+    assert result.rows[1].amount_minor is None
+    evidence = result.evidence[0]
+    assert evidence.scope_confirmed and evidence.listed_count == 2
+    assert (
+        evidence.list_complete
+        is evidence.details_complete
+        is evidence.statuses_complete
+        is False
+    )
+    assert evidence.cancellations_covered is False
     assert "synthetic-private" not in json.dumps(asdict(result), default=str)
+
+
+def test_journal_arrival_proves_neither_work_nor_payment(local_page):
+    selected = JOURNAL_HTML.replace(
+        '<button data-client-status-id="1">Пришёл</button>',
+        '<button class="active" data-client-status-id="1">Пришёл</button>',
+    ).replace(
+        "noShow.classList.toggle('active', second)", "noShow.classList.remove('active')"
+    )
+    local_page.set_content(selected)
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000, max_visits=1)
+    (visit,) = result.rows
+    assert visit.status == "arrived" and visit.status_observed
+    assert visit.services_fulfilled is None
+    assert visit.services[0].fulfilled is None
+    assert result.evidence[0].statuses_complete is False
+
+
+@pytest.mark.parametrize(
+    "label, status",
+    [
+        ("Запланировано", "planned"),
+        ("Подтверждено", "confirmed"),
+        ("Отменено", "cancelled"),
+    ],
+)
+def test_journal_explicit_source_states_remain_distinct(local_page, label, status):
+    selected = JOURNAL_HTML.replace(
+        '<button data-client-status-id="1">Пришёл</button>',
+        f'<button aria-pressed="true" data-client-status-id="1">{label}</button>',
+    ).replace(
+        "noShow.classList.toggle('active', second)", "noShow.classList.remove('active')"
+    )
+    local_page.set_content(selected)
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000)
+    assert len(result.rows) == 2
+    assert all(row.status_observed and row.status == status for row in result.rows)
+    assert result.evidence[0].statuses_complete is True
+    assert result.evidence[0].cancellations_covered is False
+
+
+def test_journal_keeps_real_hidden_service_position_incomplete(local_page):
+    hidden = JOURNAL_HTML.replace(
+        '<div class="service-item">шаблон</div>',
+        '<div class="service-item" data-service-id="502">проверочная услуга</div>',
+    )
+    local_page.set_content(hidden)
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000, max_visits=1)
+    (visit,) = result.rows
+    assert len(visit.services) == 1 and visit.services[0].external_id == "501"
+    assert visit.services_complete is False and visit.amount_minor is None
+
+
+def test_journal_keeps_line_prices_costs_and_discounts_separate(local_page):
+    html = (
+        JOURNAL_HTML.replace('value="0"', 'value="30"', 1)
+        .replace(
+            'name="services[0][cost]" value="300,75"',
+            'name="services[0][cost]" value="270,75"',
+        )
+        .replace(
+            '</div>\n      <div class="services" hidden>',
+            """<div class="service-item" data-service-id="502">
+          <div class="service-select"><span class="filter-option">камуфляж головы</span></div>
+          <div class="info-price"><input name="services[1][price]" value="100"></div>
+          <div class="info-discount-sum"><input name="services[1][discount]" value="10"></div>
+          <div class="info-cost"><input name="services[1][cost]" value="90"></div>
+        </div></div>\n      <div class="services" hidden>""",
+        )
+    )
+    local_page.set_content(html)
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000, max_visits=1)
+    (visit,) = result.rows
+    assert visit.services_complete
+    assert [line.price_minor for line in visit.services] == [30_075, 10_000]
+    assert [line.amount_minor for line in visit.services] == [27_075, 9_000]
+    assert visit.amount_minor == 36_075 and visit.discount_minor == 4_000
+    assert all(line.fulfilled is None for line in visit.services)
+
+
+def test_reader_reopens_calendar_using_standard_view_control(local_page):
+    html = (
+        JOURNAL_HTML.replace(
+            'class="journal458"', 'class="journal458 view-list"', 1
+        ).replace(
+            '      <button class="journal458-calendar-prev">',
+            '      <button class="btn-view-journal" type="button">календарь</button>\n'
+            '      <button class="journal458-calendar-prev">',
+        )
+        + """
+    <script>
+      document.querySelector('.btn-view-journal').onclick = event => {
+        document.querySelector('.journal458').classList.remove('view-list');
+        event.target.classList.add('active');
+      };
+    </script>
+    """
+    )
+    local_page.set_content(html)
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000, max_visits=1)
+    assert result.evidence[0].scope_confirmed and result.evidence[0].listed_count == 2
+    assert len(result.rows) == 1
+    assert local_page.locator(".btn-view-journal.active").count() == 1
+
+
+def test_journal_does_not_read_another_branch(local_page):
+    local_page.set_content(
+        JOURNAL_HTML.replace('data-company="91"', 'data-company="92"')
+    )
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000)
+    assert result.state == "partial" and not result.rows
+    assert (
+        not result.evidence[0].scope_confirmed
+        and result.evidence[0].listed_count is None
+    )
 
 
 def test_journal_waits_for_current_day_cards_after_navigation(local_page):
@@ -359,12 +561,15 @@ def test_empty_journal_requires_visible_day_and_empty_message(local_page):
         <p>На этот день нет записей</p>
       </div>
     """)
-    assert read.visits(local_page, "91", DAY, DAY, lambda: 300).state == "partial"
+    wrong_day = read.visits(local_page, "91", DAY, DAY, lambda: 300)
+    assert wrong_day.state == "partial" and wrong_day.evidence[0].listed_count is None
     local_page.locator(".journal458-calendar-date").evaluate(
         "node => node.textContent = 'Вт, 08 декабря'"
     )
     result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000)
-    assert result.state == "complete" and not result.rows
+    assert result.state == "partial" and not result.rows
+    assert result.evidence[0].listed_count == 0
+    assert result.evidence[0].cancellations_covered is False
 
 
 def test_collect_measured_returns_only_observed_fields(
@@ -429,7 +634,43 @@ def test_collect_measured_returns_only_observed_fields(
     assert result.metrics.launches == 1
     assert 0 < result.metrics.mean_tree_rss_bytes <= result.metrics.peak_tree_rss_bytes
     assert result.metrics.observation_bytes > 0
-    print(json.dumps(asdict(result.metrics)))
+    assert result.metrics.browser_start_seconds > 0
+    assert result.metrics.services_seconds > 0
+    assert result.metrics.schedule_seconds > 0
+    assert 0 < result.metrics.journal_cards_seconds <= result.metrics.journal_seconds
+
+
+def test_collector_distinguishes_sign_in_challenge_revocation_and_recovery(local_page):
+    target = company_url("schedule", "91")
+    fixture = {"status": 401, "body": "<h1>доступ</h1>"}
+
+    def respond(route):
+        route.fulfill(content_type="text/html; charset=utf-8", **fixture)
+
+    local_page.route(target, respond)
+    for code, html, reason in (
+        (401, "<h1>доступ</h1>", "unauthorized"),
+        (
+            200,
+            '<h1>Вход</h1><input type="password" value="synthetic-secret">',
+            "sign_in",
+        ),
+        (
+            403,
+            '<h1>Код подтверждения</h1><input autocomplete="one-time-code">',
+            "challenge",
+        ),
+    ):
+        fixture.update(status=code, body=html)
+        with pytest.raises(BrowserAuthRequired) as failure:
+            worker.open_section(local_page, "schedule", "91", lambda: 2_500)
+        assert failure.value.reason == reason
+        assert str(failure.value) == "auth_required"
+    fixture.update(status=403, body="<h1>Доступ ограничен</h1>")
+    with pytest.raises(BrowserWorkerError, match="^access_denied$"):
+        worker.open_section(local_page, "schedule", "91", lambda: 2_500)
+    fixture.update(status=200, body=SCHEDULE_HTML)
+    assert worker.open_section(local_page, "schedule", "91", lambda: 2_500)
 
 
 def test_manual_login_wait_checks_browser_before_using_navigation_url(
@@ -463,5 +704,6 @@ def test_manual_login_wait_checks_browser_before_using_navigation_url(
         yield FakeContext()
 
     monkeypatch.setattr(cli, "open_browser", fixture_browser)
+    monkeypatch.setattr(cli, "auth_reason", lambda tab: None)
     cli.manual_login("91", tmp_path, 5)
     assert "авторизация для пилотного графика подтверждена" in capsys.readouterr().out
