@@ -24,11 +24,13 @@ from barberopt.integrations.dikidi_control.queue import (
     enqueue,
 )
 from barberopt.integrations.dikidi_data.excel import ExcelImportError, parse_excel
+from barberopt.integrations.dikidi_data.metrics import DayMetrics, daily_metrics
 from barberopt.integrations.dikidi_data.sync import (
     apply_observation,
     data_status,
 )
 from barberopt.organizations.models import Branch
+from barberopt.staff.models import EmployeeBranch
 
 router = APIRouter(prefix="/integrations/dikidi")
 UPLOAD_LIMIT = 8 * 1024 * 1024
@@ -48,6 +50,11 @@ class DataView(BaseModel):
     covered_days: int
     requested_days: int
     fresh: bool
+
+
+class MetricsView(BaseModel):
+    metrics: DayMetrics
+    journal: DataView
 
 
 class JobEventView(BaseModel):
@@ -247,6 +254,41 @@ def connections(
         period=DateRangeView(start_date=period.start, end_date=period.end),
         connections=result,
     )
+
+
+@router.get("/connections/{connection_id}/metrics")
+def employee_metrics(
+    connection_id: UUID,
+    day: date,
+    employee_id: UUID,
+    account: ControlAccount,
+    session: DatabaseSession,
+) -> MetricsView:
+    # Browser and Excel imports take this connection lock before applying changes.
+    connection = _connection(session, account, connection_id, lock=True)
+    membership = session.get(
+        EmployeeBranch,
+        {
+            "organization_id": connection.organization_id,
+            "employee_id": employee_id,
+            "branch_id": connection.branch_id,
+        },
+    )
+    if membership is None:
+        raise APIError(404, "employee_not_found", "сотрудник не найден в филиале")
+
+    metrics = daily_metrics(
+        session,
+        organization_id=connection.organization_id,
+        branch_id=connection.branch_id,
+        project_id=connection.project_id,
+        employee_id=employee_id,
+        day=day,
+    )
+    journal = _data_views(session, connection, Period(day, day), datetime.now(UTC))[
+        "visits"
+    ]
+    return MetricsView(metrics=metrics, journal=journal)
 
 
 @router.post("/connections/{connection_id}/sync")

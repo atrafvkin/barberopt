@@ -27,6 +27,9 @@ from barberopt.integrations.dikidi_control.queue import (
     lock_connection,
 )
 from barberopt.integrations.dikidi_control.worker import CollectionFailure, run_one
+from barberopt.integrations.dikidi_data.catalog import CATEGORIES
+from barberopt.integrations.dikidi_data.normalize import InvalidObservation
+from barberopt.integrations.dikidi_data.sync import bind_employee, set_service_category
 from barberopt.organizations.models import Branch
 
 
@@ -68,6 +71,18 @@ def options() -> argparse.ArgumentParser:
     manual.add_argument("--mode", required=True, choices=list(Mode), type=Mode)
     manual.add_argument("--start", type=date.fromisoformat)
     manual.add_argument("--end", type=date.fromisoformat)
+
+    bind = commands.add_parser("bind-employee", help="подтвердить привязку сотрудника")
+    bind.add_argument("--connection-id", required=True, type=UUID)
+    bind.add_argument("--external-employee-id", required=True)
+    bind.add_argument("--employee-id", required=True, type=UUID)
+
+    mapping = commands.add_parser("map-service", help="сопоставить категорию услуги")
+    mapping.add_argument("--connection-id", required=True, type=UUID)
+    mapping.add_argument("--category", required=True, choices=sorted(CATEGORIES))
+    match = mapping.add_mutually_exclusive_group(required=True)
+    match.add_argument("--external-id")
+    match.add_argument("--name")
 
     commands.add_parser("schedule", help="поставить наступившие задачи на сегодня")
 
@@ -138,6 +153,36 @@ def enqueue_manually(session: Session, args: argparse.Namespace) -> dict[str, ob
     return {"job_id": str(result.job.id), "coalesced": not result.created}
 
 
+def configure_mapping(session: Session, args: argparse.Namespace) -> dict[str, str]:
+    connection = lock_connection(session, args.connection_id)
+    if connection is None:
+        raise LocalControlError("подключение недоступно")
+
+    scope = {
+        "organization_id": connection.organization_id,
+        "branch_id": connection.branch_id,
+        "project_id": connection.project_id,
+    }
+    if args.command == "bind-employee":
+        bind_employee(
+            session,
+            **scope,
+            employee_external_id=args.external_employee_id,
+            employee_id=args.employee_id,
+        )
+        status = "employee_bound"
+    else:
+        set_service_category(
+            session,
+            **scope,
+            external_id=args.external_id,
+            name=args.name,
+            category=args.category,
+        )
+        status = "service_mapped"
+    return {"connection_id": str(connection.id), "status": status}
+
+
 def execute_browser_job(
     session_factory: sessionmaker[Session], args: argparse.Namespace
 ) -> tuple[dict[str, object], int]:
@@ -203,12 +248,23 @@ def main() -> int:
                     output = configure_connection(session, args)
                 elif args.command == "enqueue":
                     output = enqueue_manually(session, args)
+                elif args.command in {"bind-employee", "map-service"}:
+                    output = configure_mapping(session, args)
                 else:
                     output = {
                         "scheduled_jobs": enqueue_due(session, at=datetime.now(UTC))
                     }
     except LocalControlError as error:
         parser.exit(2, str(error) + "\n")
+    except InvalidObservation as error:
+        message = {
+            "employee_mapping_conflict": "сопоставление конфликтует с существующей привязкой",
+            "scope_conflict": "проект уже привязан к другому филиалу",
+            "invalid_employee": "сотрудник не найден в организации",
+            "invalid_identifier": "недопустимый внешний идентификатор",
+            "invalid_text": "недопустимое название услуги",
+        }.get(error.code, "не удалось сохранить сопоставление")
+        parser.exit(2, message + "\n")
     except SQLAlchemyError:
         parser.exit(2, "не удалось изменить очередь. проверьте PostgreSQL и миграции\n")
     except ImportError:
