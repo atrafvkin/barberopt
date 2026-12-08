@@ -22,7 +22,9 @@ class SyntheticSource:
                 SourceBranch("branch-1", "demo-1", "Демо филиал 1"),
                 SourceBranch("branch-2", "demo-2", "Демо филиал 2"),
             ),
-            employees=(SourceEmployee("employee-1", "Демо Мастер", ("branch-1", "branch-2")),),
+            employees=(
+                SourceEmployee("employee-1", "Демо Мастер", ("branch-1", "branch-2")),
+            ),
             services=(
                 SourceService("service-1", "Стрижка", "haircut"),
                 SourceService("service-2", "Камуфляж головы", "head_camouflage"),

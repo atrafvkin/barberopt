@@ -93,7 +93,9 @@ def _utc(value: datetime) -> datetime:
 
 def normalize_snapshot(snapshot: SourceSnapshot) -> SourceSnapshot:
     branches = tuple(
-        SourceBranch(_text(branch.external_id, 160), _code(branch.code), _text(branch.name, 160))
+        SourceBranch(
+            _text(branch.external_id, 160), _code(branch.code), _text(branch.name, 160)
+        )
         for branch in snapshot.branches
     )
     branch_keys = _keys(tuple(branch.external_id for branch in branches))
@@ -109,13 +111,18 @@ def normalize_snapshot(snapshot: SourceSnapshot) -> SourceSnapshot:
     )
     _keys(tuple(employee.external_id for employee in employees))
     memberships = {
-        employee.external_id: _keys(employee.branch_external_ids) for employee in employees
+        employee.external_id: _keys(employee.branch_external_ids)
+        for employee in employees
     }
     if any(not assigned <= branch_keys for assigned in memberships.values()):
         raise InvalidSnapshot("employee references an unknown branch")
 
     services = tuple(
-        SourceService(_text(service.external_id, 160), _text(service.name, 160), _code(service.category))
+        SourceService(
+            _text(service.external_id, 160),
+            _text(service.name, 160),
+            _code(service.category),
+        )
         for service in snapshot.services
     )
     _keys(tuple(service.external_id for service in services))
@@ -134,7 +141,9 @@ def normalize_snapshot(snapshot: SourceSnapshot) -> SourceSnapshot:
     for shift in shifts:
         if shift.ends_at <= shift.starts_at:
             raise InvalidSnapshot("shift must end after it starts")
-        if shift.branch_external_id not in memberships.get(shift.employee_external_id, ()):
+        if shift.branch_external_id not in memberships.get(
+            shift.employee_external_id, ()
+        ):
             raise InvalidSnapshot("shift requires an employee assigned to its branch")
 
     return SourceSnapshot(branches, employees, services, shifts)
