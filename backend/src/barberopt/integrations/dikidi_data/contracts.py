@@ -10,16 +10,40 @@ MOSCOW = ZoneInfo("Europe/Moscow")
 type SectionState = Literal["absent", "partial", "complete"]
 type Quality = Literal["absent", "partial", "empty", "complete"]
 type Channel = Literal["browser", "excel"]
-type VisitStatus = Literal["planned", "completed", "no_show", "cancelled", "unknown"]
+type VisitStatus = Literal[
+    "planned",
+    "confirmed",
+    "arrived",
+    "completed",
+    "no_show",
+    "cancelled",
+    "removed",
+    "unknown",
+]
+type PriceBasis = Literal["unit", "line"]
 type ServiceCategory = Literal[
     "haircut", "beard", "head_camouflage", "beard_camouflage", "combo", "other"
 ]
 
 
 @dataclass(frozen=True, slots=True)
+class DayEvidence:
+    """Evidence about a single day, separate from the observed rows."""
+
+    day: date
+    scope_confirmed: bool
+    list_complete: bool | None = None
+    details_complete: bool | None = None
+    statuses_complete: bool | None = None
+    cancellations_covered: bool | None = None
+    listed_count: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Section[T]:
     state: SectionState = "absent"
     rows: tuple[T, ...] = ()
+    evidence: tuple[DayEvidence, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +97,9 @@ class ServiceLine:
     external_id: str | None = None
     price_minor: int | None = None
     discount_minor: int | None = None
+    quantity: int | None = None
+    fulfilled: bool | None = None
+    price_basis: PriceBasis | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +115,8 @@ class VisitObservation:
     employee_label: str | None = field(default=None, repr=False)
     reference: str | None = None
     services_complete: bool | None = None
+    status_observed: bool | None = None
+    services_fulfilled: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,13 +138,18 @@ def normalize_visit_status(value: str) -> VisitStatus:
         "planned": "planned",
         "запланирован": "planned",
         "запланировано": "planned",
-        "подтвержден": "planned",
-        "подтверждено": "planned",
+        "подтвержден": "confirmed",
+        "подтверждено": "confirmed",
+        "confirmed": "confirmed",
         "completed": "completed",
-        "пришел": "completed",
+        "arrived": "arrived",
+        "пришел": "arrived",
         "no_show": "no_show",
         "не пришел": "no_show",
         "cancelled": "cancelled",
         "отменен": "cancelled",
         "отменено": "cancelled",
+        "removed": "removed",
+        "удален": "removed",
+        "удалено": "removed",
     }.get(value.strip().casefold().replace("ё", "е"), "unknown")
