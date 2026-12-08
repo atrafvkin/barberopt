@@ -8,7 +8,6 @@ import pytest
 from sqlalchemy import func, select
 
 from barberopt.integrations.contracts import SourceReadError, SourceSnapshot
-from barberopt.integrations.demo import import_demo
 from barberopt.integrations.models import (
     ExternalIdentity,
     ExternalSource,
@@ -65,6 +64,7 @@ def _run(session_factory, organization_id, adapter, *, bindings=None):
 
 def test_demo_import_reuses_the_existing_master_and_branches(session_factory):
     from barberopt.bootstrap import bootstrap_demo
+    from barberopt.integrations.demo import import_demo
 
     with session_factory.begin() as session:
         organization = bootstrap_demo(session, token_urlsafe(24))

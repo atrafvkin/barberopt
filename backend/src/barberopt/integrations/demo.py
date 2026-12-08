@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from barberopt.auth.models import Role
+from barberopt.bootstrap import DEMO_ACCOUNTS, DEMO_SLUG
 from barberopt.config import Settings
 from barberopt.db import create_database_engine
 from barberopt.integrations.models import ExternalSource, ImportRun
@@ -17,8 +18,6 @@ from barberopt.integrations.sync import synchronize
 from barberopt.integrations.synthetic import SyntheticSource
 from barberopt.models import Account, Branch, Organization
 
-DEMO_ORGANIZATION = "barberopt-demo"
-DEMO_MASTER_EMAIL = "master@barberopt.test"
 SOURCE_KEY = "synthetic-demo"
 
 
@@ -28,7 +27,7 @@ class DemoNotReady(ValueError):
 
 def import_demo(session: Session) -> tuple[ImportRun, ExternalSource]:
     organization = session.scalar(
-        select(Organization).where(Organization.slug == DEMO_ORGANIZATION)
+        select(Organization).where(Organization.slug == DEMO_SLUG)
     )
     if organization is None:
         raise DemoNotReady()
@@ -44,7 +43,7 @@ def import_demo(session: Session) -> tuple[ImportRun, ExternalSource]:
     master_id = session.scalar(
         select(Account.employee_id).where(
             Account.organization_id == organization.id,
-            Account.email == DEMO_MASTER_EMAIL,
+            Account.email == DEMO_ACCOUNTS[Role.MASTER],
             Account.role == Role.MASTER.value,
         )
     )
@@ -66,7 +65,7 @@ def import_demo(session: Session) -> tuple[ImportRun, ExternalSource]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="импорт синтетических смен и услуг")
-    parser.add_argument("--organization", choices=(DEMO_ORGANIZATION,), required=True)
+    parser.add_argument("--organization", choices=(DEMO_SLUG,), required=True)
     parser.parse_args()
     try:
         settings = Settings()
