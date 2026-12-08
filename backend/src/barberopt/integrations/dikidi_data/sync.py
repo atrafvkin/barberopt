@@ -484,14 +484,6 @@ class _Import:
         )
         if (
             stored is not None
-            and not complete_lines
-            and stored.services
-            and lines != stored.services
-        ):
-            lines = stored.services
-            self.quality["visits"] = "partial"
-        if (
-            stored is not None
             and stored.channel == "browser"
             and obs.channel == "excel"
         ):
@@ -517,6 +509,14 @@ class _Import:
                 self.counts["visits"] += 1
                 self.counts["unchanged"] += 1
             return
+        if (
+            stored is not None
+            and not complete_lines
+            and stored.services
+            and lines != stored.services
+        ):
+            lines = stored.services
+            self.quality["visits"] = "partial"
         values = {
             "employee_id": employee_id,
             "day": day,

@@ -300,7 +300,7 @@ def test_reconciliation_holds_idless_rows_and_versions_late_changes(
                         employee_external_id=None,
                         reference="r2-c1",
                     ),
-                    replace(row, status="planned", amount_minor=70_000),
+                    replace(row, services=(ServiceLine("Камуфляж бороды"),)),
                 ),
             ),
         )
