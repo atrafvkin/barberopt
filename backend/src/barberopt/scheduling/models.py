@@ -35,3 +35,4 @@ class WorkShift(Timestamped, Base):
     branch_id: Mapped[UUID]
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

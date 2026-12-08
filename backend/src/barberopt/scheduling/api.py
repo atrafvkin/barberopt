@@ -35,6 +35,7 @@ def shifts(
 ) -> list[ShiftView]:
     query = select(WorkShift).where(
         WorkShift.organization_id == account.organization_id,
+        WorkShift.cancelled_at.is_(None),
         WorkShift.branch_id.in_(accessible_branch_ids(account)),
     )
     if account.role == Role.MASTER:

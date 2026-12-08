@@ -1,4 +1,13 @@
 from barberopt.auth.models import Account, AccountBranch, AccountEvent, AuthSession
+from barberopt.integrations.dikidi_data.models import (
+    DikidiCategoryRule,
+    DikidiProfile,
+    DikidiReview,
+    DikidiRevision,
+    DikidiRun,
+    DikidiScheduleDay,
+    DikidiVisit,
+)
 from barberopt.integrations.models import (
     ExternalIdentity,
     ExternalSource,
@@ -15,6 +24,13 @@ __all__ = [
     "AccountEvent",
     "AuthSession",
     "Branch",
+    "DikidiCategoryRule",
+    "DikidiProfile",
+    "DikidiReview",
+    "DikidiRevision",
+    "DikidiRun",
+    "DikidiScheduleDay",
+    "DikidiVisit",
     "Employee",
     "EmployeeBranch",
     "ExternalIdentity",

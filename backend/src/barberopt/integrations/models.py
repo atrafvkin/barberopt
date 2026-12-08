@@ -5,6 +5,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     String,
     UniqueConstraint,
@@ -19,10 +20,16 @@ class ExternalSource(Timestamped, Base):
     __tablename__ = "external_sources"
     __table_args__ = (
         UniqueConstraint("organization_id", "key", name="uq_external_source_org_key"),
+        ForeignKeyConstraint(
+            ("organization_id", "branch_id"),
+            ("branches.organization_id", "branches.id"),
+            name="fk_external_source_branch",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     organization_id: Mapped[UUID] = mapped_column(ForeignKey("organizations.id"))
+    branch_id: Mapped[UUID | None]
     key: Mapped[str] = mapped_column(String(80))
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -61,7 +68,7 @@ class ImportRun(Base):
     __tablename__ = "import_runs"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('success', 'empty', 'error')",
+            "status IN ('success', 'empty', 'partial', 'error')",
             name="ck_import_run_status",
         ),
         CheckConstraint(
