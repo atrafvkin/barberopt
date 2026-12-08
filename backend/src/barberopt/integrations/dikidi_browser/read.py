@@ -1,0 +1,594 @@
+"""Read fields from visible DIKIDI controls; never collect customer fields."""
+
+import calendar
+import re
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
+from typing import TYPE_CHECKING
+
+from barberopt.integrations.dikidi_data.contracts import (
+    MOSCOW,
+    EmployeeObservation,
+    Interval,
+    ScheduleDay,
+    Section,
+    ServiceLine,
+    ServiceObservation,
+    VisitObservation,
+    normalize_visit_status,
+)
+
+from .session import BrowserTemporaryError
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Page
+
+MONTHS = (
+    "январь",
+    "февраль",
+    "март",
+    "апрель",
+    "май",
+    "июнь",
+    "июль",
+    "август",
+    "сентябрь",
+    "октябрь",
+    "ноябрь",
+    "декабрь",
+)
+MONTHS_GENITIVE = (
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
+SCHEDULE_FILTER = ".sch_filter button.dropdown-toggle"
+STAFF_OPTIONS = (
+    '.sch_filter ul.dropdown-menu.inner .option-item[data-value^="item master "]'
+)
+SCHEDULE_MONTH = ".sch_months--val"
+JOURNAL = ".journal458[data-datetime]"
+RECORD = ".journal458-record"
+DIALOG = ".modal.in.journal-record"
+
+STAFF_JS = r"""rows => rows.map(row => {
+    const status = row.querySelector("td.status");
+    const label = status?.innerText.trim() || status?.querySelector("[title]")?.title;
+    return {
+        id: row.id.match(/^master-([1-9]\d{0,15})$/)?.[1],
+        name: row.querySelector(".username a")?.innerText.trim(),
+        category: row.getAttribute("data-category") || null,
+        group: row.getAttribute("data-group") || null,
+        status: label || null,
+    };
+})"""
+
+SERVICE_JS = r"""rows => rows.map(row => ({
+    id: /^\d+$/.test(row.id) ? row.id : null,
+    name: row.querySelector("td.value a")?.innerText.trim(),
+    category: row.querySelector("td.category")?.innerText.trim() || null,
+    price: row.querySelector("td.prices")?.innerText.trim() || null,
+}))"""
+
+STAFF_SELECTION_JS = r"""() =>
+    [...document.querySelectorAll('.sch_filter select option:checked')]
+        .map(el => el.value.match(/^item master ([1-9]\d{0,15})$/)?.[1])
+        .filter(Boolean)"""
+SCHEDULE_ROWS_JS = r"""() => {
+    const visible = el => el.getClientRects().length > 0;
+    const days = [...document.querySelectorAll('.sch_day--number')]
+        .filter(visible).map(el => el.innerText.trim());
+    const rows = [...document.querySelectorAll('.sch_sheet--row')].filter(visible);
+    const cells = rows.length === 1 ?
+        [...rows[0].children].filter(el => el.classList.contains('sch_sheet--cell')) : [];
+    return {
+        days,
+        cells: cells.map(cell => ({
+            working: cell.classList.contains('sch_sheet--cell-working'),
+            off: /^(выходной|нерабочий день)$/i.test((cell.getAttribute('aria-label') ||
+                cell.getAttribute('title') || '').trim()),
+            starts: [...cell.querySelectorAll('.sch_sheet--work_from')]
+                .filter(visible).map(el => el.innerText.trim()),
+            ends: [...cell.querySelectorAll('.sch_sheet--work_to')]
+                .filter(visible).map(el => el.innerText.trim()),
+        })),
+    };
+}"""
+
+CARD_JS = r"""cards => cards.map(card => ({
+    id: card.getAttribute("data-record-id"),
+    employee: card.getAttribute("data-item-id"),
+    columnEmployee: card.closest(".journal458-item[data-item-id]")?.getAttribute("data-item-id"),
+    startsAt: card.getAttribute("data-date"),
+    duration: card.getAttribute("data-duration"),
+    hasService: Boolean(card.querySelector(".journal458-record-service")),
+}))"""
+
+DETAIL_JS = r"""dialog => {
+    const visible = el => el.getClientRects().length > 0;
+    const active = el => el.classList.contains("active") ||
+        el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-selected") === "true";
+    const statuses = [...dialog.querySelectorAll("button[data-client-status-id]")]
+        .filter(el => visible(el) && active(el)).map(el => el.innerText.trim());
+    const lines = [...dialog.querySelectorAll(".services .service-item[data-service-id]")]
+        .filter(visible).map(item => {
+            const price = item.querySelector(".info-price input[name$='[price]']");
+            const cost = item.querySelector(".info-cost input[name$='[cost]']");
+            const discount = item.querySelector(".info-discount-sum input");
+            const label = item.querySelector(".service-select .filter-option")
+                || item.querySelector(".service-select button.dropdown-toggle");
+            return {
+                id: item.getAttribute("data-service-id"),
+                name: label && visible(label) ? label.innerText.trim() : null,
+                price: price && visible(price) ? price.value : null,
+                cost: cost && visible(cost) ? cost.value : null,
+                discount: discount && visible(discount) ? discount.value : null,
+            };
+        });
+    return {statuses, lines};
+}"""
+
+
+def identifier(value: str | None) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,15}", value):
+        return value
+    return None
+
+
+def label(value: str | None) -> str | None:
+    text = " ".join((value or "").split())
+    return text if 0 < len(text) <= 200 else None
+
+
+def money(value: str | None) -> int | None:
+    text = (value or "").strip()
+    match = re.fullmatch(
+        r"([0-9][0-9 \u00a0\u202f]*)(?:[,.]([0-9]{1,2}))?\s*(?:₽|р\.?|руб\.?)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+    rubles = re.sub(r"\s+", "", match[1])
+    if len(rubles) > 10:
+        return None
+    return int(rubles) * 100 + int((match[2] or "").ljust(2, "0"))
+
+
+def employees(page: "Page") -> Section[EmployeeObservation]:
+    rows = page.locator(".company-masters table tbody > tr[id^='master-']:visible")
+    extracted = rows.evaluate_all(STAFF_JS)
+    clean = []
+    for row in extracted:
+        employee_id = identifier(row.get("id"))
+        name = label(row.get("name"))
+        if employee_id and name:
+            status = (row["status"] or "").casefold()
+            active = {
+                "активен": True,
+                "работает": True,
+                "действует": True,
+                "неактивен": False,
+                "не работает": False,
+                "отключён": False,
+            }.get(status)
+            clean.append(
+                EmployeeObservation(
+                    employee_id,
+                    name,
+                    label(row["category"]),
+                    label(row["group"]),
+                    active,
+                )
+            )
+    identities = {row.external_id for row in clean}
+    complete = bool(clean) and len(identities) == len(clean) == len(extracted)
+    if not extracted:
+        complete = has_empty_message(
+            page, ".company-masters", r"нет сотрудников|сотрудники не найдены"
+        )
+    return Section(
+        "complete" if complete else "partial",
+        tuple(clean) if len(identities) == len(clean) else (),
+    )
+
+
+def services(page: "Page") -> Section[ServiceObservation]:
+    rows = page.locator(".company-services-table tbody tr[id]:visible")
+    extracted = rows.evaluate_all(SERVICE_JS)
+    clean = []
+    for row in extracted:
+        service_id = identifier(row.get("id"))
+        name = label(row.get("name"))
+        if service_id and name:
+            clean.append(
+                ServiceObservation(
+                    service_id,
+                    name,
+                    label(row["category"]),
+                    money(row["price"]),
+                )
+            )
+    identities = {row.external_id for row in clean}
+    complete = (
+        bool(clean)
+        and len(identities) == len(clean) == len(extracted)
+        and not page.locator(".company-services-table tr.more:visible").count()
+        and not page.locator(".company-services .pagination:visible").count()
+    )
+    if not extracted:
+        complete = has_empty_message(
+            page, ".company-services", r"нет услуг|услуги не найдены"
+        )
+    return Section(
+        "complete" if complete else "partial",
+        tuple(clean) if len(identities) == len(clean) else (),
+    )
+
+
+def has_empty_message(page: "Page", container: str, pattern: str) -> bool:
+    selector = re.compile(rf"^(?:{pattern})[.!]?$", re.IGNORECASE)
+    return (
+        page.locator(container).get_by_text(selector).filter(visible=True).count() > 0
+    )
+
+
+def month_key(text: str) -> tuple[int, int] | None:
+    match = re.fullmatch(r"([а-яё]+)\s+([0-9]{4})(?:\s+г\.?)?", text.strip().casefold())
+    if not match:
+        return None
+    word, year = match.groups()
+    for i, labels in enumerate(zip(MONTHS, MONTHS_GENITIVE, strict=True), 1):
+        if word in labels:
+            return int(year), i
+    return None
+
+
+def browse_month(
+    page: "Page", target: tuple[int, int], timeout: Callable[[], int]
+) -> bool:
+    month = page.locator(SCHEDULE_MONTH)
+    if month.count() != 1:
+        return False
+    current_text = month.inner_text(timeout=timeout())
+    current = month_key(current_text)
+    if current is None:
+        return False
+
+    diff = (target[0] - current[0]) * 12 + target[1] - current[1]
+    if abs(diff) > 12:
+        return False
+    arrow = ".sch_months--next" if diff > 0 else ".sch_months--prev"
+    for _ in range(abs(diff)):
+        control = page.locator(f"{arrow}:visible")
+        if control.count() != 1:
+            return False
+        control.click(timeout=timeout())
+        page.wait_for_function(
+            "previous => document.querySelector('.sch_months--val')?.innerText !== previous",
+            arg=current_text,
+            timeout=timeout(),
+        )
+        current_text = month.inner_text(timeout=timeout())
+    return month_key(current_text) == target
+
+
+def schedule_options(page: "Page", timeout: Callable[[], int]) -> tuple[str, ...]:
+    button = page.locator(SCHEDULE_FILTER)
+    if button.count() != 1:
+        return ()
+    if button.get_attribute("aria-expanded", timeout=timeout()) != "true":
+        button.click(timeout=timeout())
+    values = page.locator(STAFF_OPTIONS + ":visible").evaluate_all(
+        'nodes => nodes.map(node => node.getAttribute("data-value"))'
+    )
+    ids = tuple(
+        value.removeprefix("item master ") for value in values if isinstance(value, str)
+    )
+    if (
+        len(ids) != len(values)
+        or any(identifier(x) is None for x in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        return ()
+    return ids
+
+
+def select_employee(
+    page: "Page", employee_id: str, roster_count: int, timeout: Callable[[], int]
+) -> bool:
+    previous = page.evaluate(STAFF_SELECTION_JS)
+    if roster_count == 1 and previous == [employee_id]:
+        return True
+    menu = page.locator(SCHEDULE_FILTER)
+    if roster_count > 1 and len(previous) == 1:
+        if menu.get_attribute("aria-expanded", timeout=timeout()) != "true":
+            menu.click(timeout=timeout())
+        all_staff = page.locator(
+            '.sch_filter ul.dropdown-menu.inner .option-group[data-value="all"]:visible'
+        )
+        if all_staff.count() != 1:
+            return False
+        all_staff.click(timeout=timeout())
+        page.wait_for_function(
+            """() => document.querySelectorAll('.sch_sheet--row').length > 1""",
+            timeout=timeout(),
+        )
+    if menu.get_attribute("aria-expanded", timeout=timeout()) != "true":
+        menu.click(timeout=timeout())
+    option = page.locator(
+        f'{STAFF_OPTIONS}[data-value="item master {employee_id}"]:visible'
+    )
+    if option.count() != 1:
+        return False
+    option.click(timeout=timeout())
+    page.wait_for_function(
+        """id => {
+            const selected = [...document.querySelectorAll('.sch_filter select option:checked')]
+                .filter(e => e.value.startsWith("item master "));
+            return selected.length === 1 && selected[0].value === 'item master ' + id
+                && document.querySelectorAll('.sch_sheet--row').length === 1;
+        }""",
+        arg=employee_id,
+        timeout=timeout(),
+    )
+    return True
+
+
+def schedule_day(employee_id: str, day: date, cell: dict) -> ScheduleDay:
+    if not cell["working"]:
+        return ScheduleDay(employee_id, day, day_off=cell["off"], complete=cell["off"])
+
+    starts = cell["starts"]
+    ends = cell["ends"]
+    intervals = []
+    if not starts or len(starts) != len(ends) or cell["off"]:
+        return ScheduleDay(employee_id, day, complete=False)
+    for begin, end in zip(starts, ends, strict=True):
+        if not re.fullmatch(r"\d{1,2}:\d{2}", begin) or not re.fullmatch(
+            r"\d{1,2}:\d{2}", end
+        ):
+            return ScheduleDay(employee_id, day, complete=False)
+        try:
+            starts_at = datetime.combine(
+                day, time.fromisoformat(begin.zfill(5)), tzinfo=MOSCOW
+            )
+            if end == "24:00":
+                ends_at = datetime.combine(
+                    day + timedelta(days=1), time.min, tzinfo=MOSCOW
+                )
+            else:
+                ends_at = datetime.combine(
+                    day, time.fromisoformat(end.zfill(5)), tzinfo=MOSCOW
+                )
+        except ValueError:
+            return ScheduleDay(employee_id, day, complete=False)
+        if starts_at >= ends_at:
+            return ScheduleDay(employee_id, day, complete=False)
+        intervals.append(Interval(starts_at, ends_at))
+    return ScheduleDay(employee_id, day, tuple(intervals))
+
+
+def calendar_dates(start_date: date, end_date: date) -> Iterable[date]:
+    for offset in range((end_date - start_date).days + 1):
+        yield start_date + timedelta(days=offset)
+
+
+def schedule(
+    page: "Page",
+    start: date,
+    end: date,
+    timeout: Callable[[], int],
+    *,
+    max_employees: int | None = None,
+) -> Section[ScheduleDay]:
+    dates_by_month: dict[tuple[int, int], list[date]] = {}
+    for day in calendar_dates(start, end):
+        dates_by_month.setdefault((day.year, day.month), []).append(day)
+    results = []
+    complete = True
+    for target, days in dates_by_month.items():
+        if not browse_month(page, target, timeout):
+            complete = False
+            continue
+        roster = schedule_options(page, timeout)
+        if not roster:
+            complete = False
+            continue
+        if max_employees is not None and len(roster) > max_employees:
+            complete = False
+        for employee_id in roster[:max_employees]:
+            if not select_employee(page, employee_id, len(roster), timeout):
+                complete = False
+                continue
+            data = page.evaluate(SCHEDULE_ROWS_JS)
+            expected_count = calendar.monthrange(*target)[1]
+            header = [str(d) for d in range(1, expected_count + 1)]
+            if data["days"] != header or len(data["cells"]) != expected_count:
+                complete = False
+                continue
+            for day in days:
+                item = schedule_day(employee_id, day, data["cells"][day.day - 1])
+                complete = complete and item.complete
+                results.append(item)
+    return Section("complete" if complete and results else "partial", tuple(results))
+
+
+def journal_day(value: str | None) -> date | None:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def select_journal_date(page: "Page", target: date, timeout: Callable[[], int]) -> bool:
+    journal = page.locator(JOURNAL)
+    current = journal_day(journal.get_attribute("data-datetime", timeout=timeout()))
+    if current is None:
+        return False
+    diff = (target - current).days
+    if abs(diff) > 31:
+        return False
+    arrow = ".journal458-calendar-next" if diff > 0 else ".journal458-calendar-prev"
+    step = timedelta(days=1 if diff > 0 else -1)
+    for _ in range(abs(diff)):
+        control = page.locator(f"{arrow}:visible")
+        if control.count() != 1:
+            return False
+        control.click(timeout=timeout())
+        current += step
+        page.wait_for_function(
+            """day => document.querySelector('.journal458[data-datetime]')?.getAttribute(
+                'data-datetime'
+            )?.startsWith(day)""",
+            arg=current.isoformat(),
+            timeout=timeout(),
+        )
+    return True
+
+
+def visit_time(value: str | None, target: date) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(value or "")
+    except ValueError:
+        return None
+    moment = (
+        moment.astimezone(MOSCOW) if moment.tzinfo else moment.replace(tzinfo=MOSCOW)
+    )
+    return moment if target == moment.date() else None
+
+
+def detail_fields(data: dict) -> tuple[tuple[ServiceLine, ...], int | None, int | None]:
+    lines = []
+    costs = []
+    discounts = []
+    for row in data["lines"]:
+        name = label(row["name"])
+        if not name or name.casefold() in {"выберите услугу", "услуга"}:
+            continue
+        price = money(row["price"])
+        discount = money(row["discount"])
+        cost = money(row["cost"])
+        lines.append(ServiceLine(name, identifier(row["id"]), price, discount))
+        costs.append(cost)
+        discounts.append(discount)
+    amount = (
+        sum(cost for cost in costs if cost is not None)
+        if costs and None not in costs
+        else None
+    )
+    discount_total = (
+        sum(d for d in discounts if d is not None)
+        if discounts and None not in discounts
+        else None
+    )
+    return tuple(lines), amount, discount_total
+
+
+def detail_for_record(
+    page: "Page", record_id: str, timeout: Callable[[], int]
+) -> dict | None:
+    target = page.locator(
+        f'{RECORD}[data-record-id="{record_id}"]:has(.journal458-record-service):visible'
+    )
+    if target.count() != 1:
+        return None
+    target.locator(".journal458-record-service").click(timeout=timeout())
+    window = page.locator(f"{DIALOG}:visible")
+    window.wait_for(state="visible", timeout=timeout())
+    try:
+        return window.evaluate(DETAIL_JS, timeout=timeout())
+    finally:
+        close = window.locator("button.bootbox-close-button.close:visible")
+        if close.count() != 1:
+            raise BrowserTemporaryError("page_unavailable")
+        close.click(timeout=timeout())
+        window.wait_for(state="hidden", timeout=timeout())
+
+
+def visits(
+    page: "Page",
+    project_id: str,
+    start: date,
+    end: date,
+    timeout: Callable[[], int],
+    *,
+    max_visits: int | None = None,
+) -> Section[VisitObservation]:
+    results = []
+    all_explicitly_empty = True
+    for day in calendar_dates(start, end):
+        if not select_journal_date(page, day, timeout):
+            all_explicitly_empty = False
+            continue
+        root = page.locator(JOURNAL)
+        if root.get_attribute("data-company", timeout=timeout()) != project_id:
+            all_explicitly_empty = False
+            continue
+        cards = page.locator(f"{JOURNAL} {RECORD}:visible").evaluate_all(CARD_JS)
+        candidate_visits = [card for card in cards if card["hasService"]]
+        if not candidate_visits:
+            all_explicitly_empty &= not cards and has_empty_message(
+                page, JOURNAL, r"нет записей|записей нет|на этот день нет записей"
+            )
+            continue
+        all_explicitly_empty = False
+        for card in candidate_visits:
+            if max_visits is not None and len(results) >= max_visits:
+                break
+            record_id = identifier(card["id"])
+            employee_id = identifier(card["employee"])
+            if employee_id != identifier(card["columnEmployee"]):
+                employee_id = None
+            starts_at = visit_time(card["startsAt"], day)
+            if starts_at is None:
+                continue
+            duration = card["duration"] or ""
+            ends_at = (
+                starts_at + timedelta(minutes=int(duration))
+                if re.fullmatch(r"[1-9][0-9]{0,2}", duration)
+                else None
+            )
+            detail = detail_for_record(page, record_id, timeout) if record_id else None
+            status = "unknown"
+            amount = discount = None
+            lines = ()
+            if detail:
+                if len(detail["statuses"]) == 1:
+                    status = normalize_visit_status(detail["statuses"][0])
+                lines, amount, discount = detail_fields(detail)
+            results.append(
+                VisitObservation(
+                    record_id,
+                    employee_id,
+                    starts_at,
+                    ends_at,
+                    status,
+                    lines,
+                    amount,
+                    discount,
+                )
+            )
+
+    # Calendar cards do not establish coverage of deleted or hidden cancelled records.
+    id_counts = Counter(record.external_id for record in results if record.external_id)
+    rows = tuple(
+        replace(record, external_id=None)
+        if id_counts[record.external_id] > 1
+        else record
+        for record in results
+    )
+    return Section("complete" if all_explicitly_empty else "partial", rows)

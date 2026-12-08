@@ -1,0 +1,144 @@
+import argparse
+import json
+import re
+import sys
+import time
+from collections import Counter
+from dataclasses import asdict
+from datetime import date
+from pathlib import Path
+
+from .session import (
+    SECTION_LANDMARKS,
+    BrowserAuthRequired,
+    BrowserWorkerError,
+    company_url,
+    matches_company,
+    open_browser,
+)
+from .worker import collect_measured
+
+
+def manual_login(project_id: str, profile_dir: Path, wait_seconds: int) -> None:
+    url = company_url("schedule", project_id)
+    with open_browser(profile_dir, headless=False, timeout_ms=20_000) as context:
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto(url, wait_until="domcontentloaded")
+        page.bring_to_front()
+        if not any(
+            matches_company(tab.url, "schedule", project_id)
+            and tab.locator(SECTION_LANDMARKS["schedule"]).is_visible()
+            for tab in context.pages
+        ):
+            print(
+                "открылось отдельное окно chromium. выполните вход в DIKIDI вручную "
+                "и откройте график пилотного филиала в этом окне.",
+                flush=True,
+            )
+
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            pages = context.pages
+            if not pages:
+                break
+            for tab in pages:
+                if (
+                    matches_company(tab.url, "schedule", project_id)
+                    and tab.locator(SECTION_LANDMARKS["schedule"]).is_visible()
+                ):
+                    print("авторизация для пилотного графика подтверждена.", flush=True)
+                    return
+            time.sleep(0.5)
+        raise BrowserAuthRequired()
+
+
+def smoke(options: argparse.Namespace) -> None:
+    result = collect_measured(
+        project_id=options.project_id,
+        start_date=options.start_date,
+        end_date=options.end_date,
+        sections=options.sections,
+        profile_dir=options.profile_dir,
+        max_employees=options.max_employees,
+        max_visits=options.max_visits,
+    )
+    observation = result.observation
+    sections = {
+        section: {
+            "state": getattr(observation, section).state,
+            "rows": len(getattr(observation, section).rows),
+        }
+        for section in options.sections
+    }
+    print(
+        json.dumps(
+            {
+                "sections": sections,
+                "work_intervals": sum(
+                    len(day.intervals) for day in observation.schedule.rows
+                ),
+                "explicit_days_off": sum(
+                    day.day_off for day in observation.schedule.rows
+                ),
+                "visit_statuses": dict(
+                    Counter(visit.status for visit in observation.visits.rows)
+                ),
+                "visits_with_employee_id": sum(
+                    bool(visit.employee_external_id)
+                    for visit in observation.visits.rows
+                ),
+                "visits_with_service_lines": sum(
+                    bool(visit.services) for visit in observation.visits.rows
+                ),
+                "catalog_camouflage_rows": sum(
+                    bool(
+                        re.match(
+                            r"^камуфляж (?:головы|бороды)\b",
+                            service.name,
+                            re.IGNORECASE,
+                        )
+                    )
+                    for service in observation.services.rows
+                ),
+                "metrics": asdict(result.metrics),
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="браузерный модуль DIKIDI")
+    commands = parser.add_subparsers(dest="command", required=True)
+    login = commands.add_parser("login", help="войти в DIKIDI вручную в отдельном окне")
+    login.add_argument(
+        "--wait-seconds", type=int, default=300, choices=range(5, 901), metavar="5–900"
+    )
+    check = commands.add_parser("smoke", help="проверить чтение минимальной выборки")
+    check.add_argument("--start-date", type=date.fromisoformat, required=True)
+    check.add_argument("--end-date", type=date.fromisoformat, required=True)
+    check.add_argument(
+        "--sections",
+        nargs="+",
+        choices=tuple(SECTION_LANDMARKS),
+        default=list(SECTION_LANDMARKS),
+    )
+    check.add_argument("--max-employees", type=int, default=3)
+    check.add_argument("--max-visits", type=int, default=2)
+    for command in (login, check):
+        command.add_argument("--project-id", required=True)
+        command.add_argument("--profile-dir", type=Path, required=True)
+    options = parser.parse_args()
+    try:
+        if options.command == "login":
+            manual_login(options.project_id, options.profile_dir, options.wait_seconds)
+        else:
+            smoke(options)
+        return 0
+    except BrowserWorkerError as error:
+        print(error.code, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
