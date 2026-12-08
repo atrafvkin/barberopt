@@ -210,6 +210,8 @@ def test_filter_binds_calendar_to_checked_numeric_identity(local_page):
 
 JOURNAL_HTML = """
     <div class="journal458" data-datetime="2026-12-08 00:00:00" data-company="91">
+      <button class="journal458-calendar-prev">назад</button>
+      <div class="journal458-calendar-date">Вт, 08 декабря</div>
       <div class="journal458-item" data-item-id="101">
         <div class="journal458-record" data-record-id="301" data-item-id="101"
              data-date="2026-12-08 09:00:00" data-duration="60">
@@ -227,7 +229,8 @@ JOURNAL_HTML = """
       <button class="bootbox-close-button close">закрыть</button>
       <button data-client-status-id="1">Пришёл</button>
       <button data-client-status-id="2">Не пришёл</button>
-      <div class="services">
+      <div class="sms-status text-right" data-record-id="">индикатор</div>
+      <div class="services clearfix">
         <div class="service-item" data-service-id="501">
           <div class="service-select"><span class="filter-option">сервис а</span></div>
           <div class="info-price"><input name="services[0][price]" value="300,75"></div>
@@ -242,7 +245,17 @@ JOURNAL_HTML = """
       const noShow = modal.querySelector('[data-client-status-id="2"]');
       for (const record of document.querySelectorAll('.journal458-record')) {
         record.onclick = () => {
-          noShow.classList.toggle('active', record.getAttribute('data-record-id') === '302');
+          const recordId = record.getAttribute('data-record-id');
+          const second = recordId === '302';
+          modal.querySelector('.sms-status').setAttribute('data-record-id', recordId);
+          noShow.classList.toggle('active', second);
+          modal.querySelector('.unrecognized-service')?.remove();
+          if (second) {
+            const missing = document.createElement('div');
+            missing.className = 'service-item unrecognized-service';
+            missing.textContent = 'неизвестная позиция';
+            modal.querySelector('.services').append(missing);
+          }
           modal.hidden = false;
         };
       }
@@ -262,7 +275,60 @@ def test_visible_journal_uses_selected_status_and_omits_customer_fields(local_pa
     )
     assert result.rows[0].amount_minor == 30_075
     assert result.rows[0].services[0].external_id == "501"
+    assert [row.services_complete for row in result.rows] == [True, False]
     assert "synthetic-private" not in json.dumps(asdict(result), default=str)
+
+
+def test_journal_waits_for_current_day_cards_after_navigation(local_page):
+    html = JOURNAL_HTML.replace("2026-12-08", "2026-12-09").replace(
+        "Вт, 08 декабря", "Ср, 09 декабря"
+    )
+    html += """
+      <script>
+        document.querySelector('.journal458-calendar-prev').onclick = () => {
+          history.replaceState(null, '', '?company=91&date=2026-12-08');
+          document.querySelector('.journal458-calendar-date').textContent = 'Вт, 08 декабря';
+          setTimeout(() => {
+            for (const card of document.querySelectorAll('.journal458-record')) {
+              card.dataset.date = card.dataset.date.replace('2026-12-09', '2026-12-08');
+            }
+          }, 120);
+        };
+      </script>
+    """
+    local_page.route(
+        company_url("visits", "91"),
+        lambda route: route.fulfill(
+            status=200, content_type="text/html; charset=utf-8", body=html
+        ),
+    )
+    local_page.goto(company_url("visits", "91"))
+    period = read.visits(local_page, "91", DAY, DAY, lambda: 3_000)
+    assert (
+        local_page.locator(".journal458-calendar-date").inner_text() == "Вт, 08 декабря"
+    )
+    assert local_page.url.endswith("date=2026-12-08")
+    assert [visit.starts_at.date() for visit in period.rows] == [DAY, DAY]
+    assert (
+        local_page.locator(read.JOURNAL)
+        .get_attribute("data-datetime")
+        .startswith("2026-12-09")
+    )
+
+
+def test_empty_journal_requires_visible_day_and_empty_message(local_page):
+    local_page.set_content("""
+      <div class="journal458" data-datetime="2026-12-08 00:00:00" data-company="91">
+        <div class="journal458-calendar-date">Ср, 09 декабря</div>
+        <p>На этот день нет записей</p>
+      </div>
+    """)
+    assert read.visits(local_page, "91", DAY, DAY, lambda: 300).state == "partial"
+    local_page.locator(".journal458-calendar-date").evaluate(
+        "node => node.textContent = 'Вт, 08 декабря'"
+    )
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000)
+    assert result.state == "complete" and not result.rows
 
 
 def test_collect_measured_returns_only_observed_fields(

@@ -7,6 +7,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from barberopt.integrations.dikidi_data.contracts import (
     MOSCOW,
@@ -60,7 +63,7 @@ STAFF_OPTIONS = (
 SCHEDULE_MONTH = ".sch_months--val"
 JOURNAL = ".journal458[data-datetime]"
 RECORD = ".journal458-record"
-DIALOG = ".modal.in.journal-record"
+DIALOG = ".modal.journal-record"
 
 STAFF_JS = r"""rows => rows.map(row => {
     const status = row.querySelector("td.status");
@@ -115,13 +118,34 @@ CARD_JS = r"""cards => cards.map(card => ({
     hasService: Boolean(card.querySelector(".journal458-record-service")),
 }))"""
 
+JOURNAL_DATE_JS = r"""({date, day, month}) => {
+    const journal = document.querySelector('.journal458[data-datetime]');
+    const caption = journal?.querySelector('.journal458-calendar-date');
+    if (!caption?.getClientRects().length) return false;
+    const match = caption.innerText.trim().match(/(?:^|,\s*)(\d{1,2})\s+([а-яё]+)$/i);
+    if (!match || Number(match[1]) !== day || match[2].toLowerCase() !== month) return false;
+
+    // The root's original date can stay unchanged as the journal switches days.
+    const dates = new URL(location.href).searchParams.getAll('date');
+    const active = dates.length === 0 ? journal.getAttribute('data-datetime').slice(0, 10)
+        : dates.length === 1 ? dates[0] : null;
+    if (active !== date) return false;
+
+    const cards = [...journal.querySelectorAll('.journal458-record:has(.journal458-record-service)')]
+        .filter(el => el.getClientRects().length > 0);
+    return cards.every(card => card.getAttribute('data-date')?.slice(0, 10) === date);
+}"""
+
 DETAIL_JS = r"""dialog => {
     const visible = el => el.getClientRects().length > 0;
     const active = el => el.classList.contains("active") ||
         el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-selected") === "true";
     const statuses = [...dialog.querySelectorAll("button[data-client-status-id]")]
         .filter(el => visible(el) && active(el)).map(el => el.innerText.trim());
-    const lines = [...dialog.querySelectorAll(".services .service-item[data-service-id]")]
+    const sections = [...dialog.querySelectorAll(".services")].filter(visible);
+    const section = sections.length === 1 ? sections[0] : null;
+    const rows = [...dialog.querySelectorAll(".services .service-item")];
+    const lines = rows
         .filter(visible).map(item => {
             const price = item.querySelector(".info-price input[name$='[price]']");
             const cost = item.querySelector(".info-cost input[name$='[cost]']");
@@ -136,7 +160,13 @@ DETAIL_JS = r"""dialog => {
                 discount: discount && visible(discount) ? discount.value : null,
             };
         });
-    return {statuses, lines};
+    return {
+        statuses,
+        lines,
+        rowCount: rows.length,
+        servicesReady: Boolean(section?.matches('.services.clearfix') &&
+            !section.closest('[aria-busy="true"]') && rows.every(item => section.contains(item))),
+    };
 }"""
 
 
@@ -436,12 +466,20 @@ def journal_day(value: str | None) -> date | None:
 
 def select_journal_date(page: "Page", target: date, timeout: Callable[[], int]) -> bool:
     journal = page.locator(JOURNAL)
-    current = journal_day(journal.get_attribute("data-datetime", timeout=timeout()))
+    dates = parse_qs(urlsplit(page.url).query, keep_blank_values=True).get("date")
+    if dates is None:
+        current = journal_day(journal.get_attribute("data-datetime", timeout=timeout()))
+    elif len(dates) == 1:
+        current = journal_day(dates[0])
+    else:
+        return False
     if current is None:
         return False
     diff = (target - current).days
     if abs(diff) > 31:
         return False
+    if not diff:
+        return wait_for_journal_date(page, target, timeout)
     arrow = ".journal458-calendar-next" if diff > 0 else ".journal458-calendar-prev"
     step = timedelta(days=1 if diff > 0 else -1)
     for _ in range(abs(diff)):
@@ -450,13 +488,24 @@ def select_journal_date(page: "Page", target: date, timeout: Callable[[], int]) 
             return False
         control.click(timeout=timeout())
         current += step
+        if not wait_for_journal_date(page, current, timeout):
+            return False
+    return True
+
+
+def wait_for_journal_date(page: "Page", day: date, timeout: Callable[[], int]) -> bool:
+    try:
         page.wait_for_function(
-            """day => document.querySelector('.journal458[data-datetime]')?.getAttribute(
-                'data-datetime'
-            )?.startsWith(day)""",
-            arg=current.isoformat(),
+            JOURNAL_DATE_JS,
+            arg={
+                "date": day.isoformat(),
+                "day": day.day,
+                "month": MONTHS_GENITIVE[day.month - 1],
+            },
             timeout=timeout(),
         )
+    except PlaywrightTimeout:
+        return False
     return True
 
 
@@ -504,12 +553,22 @@ def detail_for_record(
     target = page.locator(
         f'{RECORD}[data-record-id="{record_id}"]:has(.journal458-record-service):visible'
     )
-    if target.count() != 1:
-        return None
-    target.locator(".journal458-record-service").click(timeout=timeout())
     window = page.locator(f"{DIALOG}:visible")
-    window.wait_for(state="visible", timeout=timeout())
+    if window.count() or target.count() != 1:
+        return None
     try:
+        target.locator(".journal458-record-service").click(
+            timeout=min(timeout(), 5_000)
+        )
+        window.wait_for(state="visible", timeout=min(timeout(), 5_000))
+    except PlaywrightTimeout:
+        return None
+    try:
+        owner = window.locator(f'.sms-status[data-record-id="{record_id}"]:visible')
+        try:
+            owner.wait_for(state="visible", timeout=min(timeout(), 3_000))
+        except PlaywrightTimeout:
+            return None
         return window.evaluate(DETAIL_JS, timeout=timeout())
     finally:
         close = window.locator("button.bootbox-close-button.close:visible")
@@ -566,10 +625,20 @@ def visits(
             status = "unknown"
             amount = discount = None
             lines = ()
+            services_complete = False
             if detail:
                 if len(detail["statuses"]) == 1:
                     status = normalize_visit_status(detail["statuses"][0])
                 lines, amount, discount = detail_fields(detail)
+                services_complete = (
+                    detail["servicesReady"]
+                    and detail["rowCount"] == len(lines) > 0
+                    and amount is not None
+                    and all(
+                        line.external_id and line.price_minor is not None
+                        for line in lines
+                    )
+                )
             results.append(
                 VisitObservation(
                     record_id,
@@ -580,6 +649,7 @@ def visits(
                     lines,
                     amount,
                     discount,
+                    services_complete=services_complete,
                 )
             )
 
