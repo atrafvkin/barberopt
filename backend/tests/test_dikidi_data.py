@@ -645,6 +645,67 @@ def test_failed_scope_and_missing_rows_preserve_history_until_explicit_removal(
         ]
 
 
+def test_visit_move_clears_old_day_only_after_reconciliation(session_factory, scope):
+    with session_factory.begin() as db:
+        bind(db, scope)
+        base = observed()
+        original = apply(
+            db, scope, replace(base, visits=replace(base.visits, evidence=(proof(1),)))
+        )
+        row = base.visits.rows[0]
+        one_day = timedelta(days=1)
+        next_day = DAY + one_day
+        moved = replace(
+            row, starts_at=row.starts_at + one_day, ends_at=row.ends_at + one_day
+        )
+        confirmed_next_day = replace(proof(1), day=next_day)
+        for candidate, day_proof in (
+            (moved, replace(confirmed_next_day, scope_confirmed=False)),
+            (replace(moved, employee_external_id="unmapped-id"), confirmed_next_day),
+        ):
+            apply(
+                db,
+                scope,
+                Observation(
+                    "project-1",
+                    DAY,
+                    next_day,
+                    visits=Section("complete", (candidate,), (proof(0), day_proof)),
+                ),
+            )
+            previous = data_status(
+                db, **scope_args(scope), start_date=DAY, end_date=DAY
+            )
+            assert previous["visits"].fields["list"].state == "empty"
+            assert previous["visits"].fields["local"].state == "partial"
+            assert (
+                db.get_one(DikidiVisit, (original.source_id, row.external_id)).day
+                == DAY
+            )
+
+        assert (
+            "visit_missing_from_list"
+            in db.scalars(
+                select(DikidiReview.reason).where(DikidiReview.day == DAY)
+            ).all()
+        )
+        apply(
+            db,
+            scope,
+            Observation(
+                "project-1",
+                DAY,
+                next_day,
+                visits=Section("complete", (moved,), (proof(0), confirmed_next_day)),
+            ),
+        )
+        previous = data_status(db, **scope_args(scope), start_date=DAY, end_date=DAY)
+        assert previous["visits"].fields["local"].state == "empty"
+        assert count(db, DikidiVisit) == 1
+        visit = db.get_one(DikidiVisit, (original.source_id, row.external_id))
+        assert visit.day == next_day and visit.revision == 2
+
+
 def test_sparse_refresh_preserves_proven_line_values_without_new_versions(
     session_factory, scope
 ):

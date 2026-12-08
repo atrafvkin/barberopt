@@ -559,20 +559,20 @@ class _Import:
             self.counts["scheduled_days"] += 1
 
     def _record_missing_visits(self) -> None:
+        """Check confirmed daily lists against visits still assigned to each day."""
         obs = self.observation
-        all_rows = obs.visits.rows
         if obs.channel != "browser":
             return
-        known_ids = {row.external_id for row in all_rows if row.external_id is not None}
-        listed_counts = Counter(
-            row.starts_at.astimezone(MOSCOW).date() for row in all_rows
-        )
+        listed: dict[date, Counter[str | None]] = defaultdict(Counter)
+        for row in obs.visits.rows:
+            day = row.starts_at.astimezone(MOSCOW).date()
+            listed[day][row.external_id] += 1
         complete = {
             proof.day: proof.cancellations_covered is True
             for proof in obs.visits.evidence
             if proof.scope_confirmed
             and proof.list_complete is True
-            and proof.listed_count == listed_counts[proof.day]
+            and proof.listed_count == listed[proof.day].total()
         }
         if not complete:
             return
@@ -588,7 +588,8 @@ class _Import:
         missing = Counter(
             day
             for day, status, external_id in retained
-            if external_id not in known_ids and (status != "cancelled" or complete[day])
+            if external_id not in listed[day]
+            and (status != "cancelled" or complete[day])
         )
         for day, count in missing.items():
             self.hold(
@@ -771,10 +772,10 @@ class _Import:
                 self.session, self.source, obs.start_date, obs.end_date
             ):
                 self.hold("visits", day, "empty_visits_conflict", {}, "empty_slice")
-        self._record_missing_visits()
         for index, row in enumerate(obs.visits.rows):
             self.visit(row, index)
         self.session.flush()
+        self._record_missing_visits()
         self.counts.update(result.action for result in results)
         return results
 
