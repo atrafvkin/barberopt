@@ -1,0 +1,224 @@
+import argparse
+import json
+import re
+from dataclasses import asdict
+from datetime import UTC, date, datetime, time
+from pathlib import Path
+from uuid import UUID
+
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
+
+from barberopt.config import Settings
+from barberopt.db import create_database_engine
+from barberopt.integrations.dikidi_control.models import DikidiConnection
+from barberopt.integrations.dikidi_control.queue import (
+    MOSCOW,
+    Claim,
+    Mode,
+    Period,
+    PeriodBusy,
+    default_period,
+    enqueue,
+    enqueue_due,
+    lock_connection,
+)
+from barberopt.integrations.dikidi_control.worker import CollectionFailure, run_one
+from barberopt.organizations.models import Branch
+
+
+class LocalControlError(Exception):
+    """The local operator supplied unsupported options."""
+
+
+def parse_project(value: str) -> str:
+    if re.fullmatch(r"[1-9][0-9]{0,19}", value) is None:
+        raise argparse.ArgumentTypeError("укажите числовой идентификатор проекта")
+    return value
+
+
+def parse_clock(value: str) -> time:
+    if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) is None:
+        raise argparse.ArgumentTypeError("укажите время в формате ЧЧ:ММ")
+    return time.fromisoformat(value)
+
+
+def parse_evening(value: str) -> time | None:
+    return None if value == "off" else parse_clock(value)
+
+
+def options() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="локальное управление DIKIDI")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    configure = commands.add_parser("configure", help="привязать проект к филиалу")
+    configure.add_argument("--branch-id", required=True, type=UUID)
+    configure.add_argument("--project-id", required=True, type=parse_project)
+    configure.add_argument("--morning", type=parse_clock, default=argparse.SUPPRESS)
+    configure.add_argument("--evening", type=parse_evening, default=argparse.SUPPRESS)
+    configure.add_argument(
+        "--enabled", action=argparse.BooleanOptionalAction, default=None
+    )
+
+    manual = commands.add_parser("enqueue", help="поставить задачу вручную")
+    manual.add_argument("--connection-id", required=True, type=UUID)
+    manual.add_argument("--mode", required=True, choices=list(Mode), type=Mode)
+    manual.add_argument("--start", type=date.fromisoformat)
+    manual.add_argument("--end", type=date.fromisoformat)
+
+    commands.add_parser("schedule", help="поставить наступившие задачи на сегодня")
+
+    worker = commands.add_parser("run-once", help="провести одну задачу и завершиться")
+    worker.add_argument("--connection-id", type=UUID)
+    worker.add_argument("--profile-dir", required=True, type=Path)
+    return parser
+
+
+def configure_connection(session: Session, args: argparse.Namespace) -> dict[str, str]:
+    branch = session.get(Branch, args.branch_id)
+    if branch is None:
+        raise LocalControlError("филиал не найден")
+
+    connection = session.scalar(
+        select(DikidiConnection)
+        .where(
+            DikidiConnection.branch_id == branch.id,
+            DikidiConnection.organization_id == branch.organization_id,
+        )
+        .with_for_update()
+    )
+    if connection is None:
+        connection = DikidiConnection(
+            branch_id=branch.id,
+            organization_id=branch.organization_id,
+            project_id=args.project_id,
+        )
+        session.add(connection)
+    elif connection.project_id != args.project_id:
+        raise LocalControlError("у филиала уже есть привязка к другому проекту")
+
+    if hasattr(args, "morning"):
+        connection.morning_time = args.morning
+    if hasattr(args, "evening"):
+        connection.evening_time = args.evening
+    if args.enabled is not None:
+        connection.enabled = args.enabled
+    session.flush()
+    return {"connection_id": str(connection.id)}
+
+
+def enqueue_manually(session: Session, args: argparse.Namespace) -> dict[str, object]:
+    at = datetime.now(UTC)
+    connection = lock_connection(session, args.connection_id)
+    if connection is None or not connection.enabled:
+        raise LocalControlError("подключение недоступно")
+    if (args.start is None) != (args.end is None):
+        raise LocalControlError("укажите обе границы периода")
+    try:
+        period = (
+            default_period(args.mode, at.astimezone(MOSCOW).date())
+            if args.start is None
+            else Period(args.start, args.end)
+        )
+        result = enqueue(
+            session,
+            connection,
+            mode=args.mode,
+            period=period,
+            at=at,
+            allow_auth_retry=True,
+        )
+    except ValueError:
+        raise LocalControlError("укажите период от 1 до 31 дня") from None
+    except PeriodBusy:
+        raise LocalControlError("задача за другой период выполняется") from None
+    return {"job_id": str(result.job.id), "coalesced": not result.created}
+
+
+def execute_browser_job(
+    session_factory: sessionmaker[Session], args: argparse.Namespace
+) -> tuple[dict[str, object], int]:
+    from barberopt.integrations.dikidi_browser import (
+        BrowserWorkerError,
+        collect_measured,
+    )
+
+    metrics: dict[str, int | float] | None = None
+
+    def collect(claim: Claim):
+        nonlocal metrics
+        try:
+            result = collect_measured(
+                project_id=claim.project_id,
+                start_date=claim.period.start,
+                end_date=claim.period.end,
+                sections=claim.mode.sections,
+                profile_dir=args.profile_dir,
+            )
+        except BrowserWorkerError as error:
+            raise CollectionFailure(error.code) from None
+        metrics = {
+            "elapsed_seconds": result.metrics.elapsed_seconds,
+            "mean_cpu_percent": result.metrics.mean_cpu_percent,
+            "peak_tree_rss_bytes": result.metrics.peak_tree_rss_bytes,
+            "launches": result.metrics.launches,
+            "observation_bytes": result.metrics.observation_bytes,
+        }
+        return result.observation
+
+    result = run_one(session_factory, collect, connection_id=args.connection_id)
+    output = asdict(result)
+    if metrics is not None:
+        output["metrics"] = metrics
+    exit_code = 0 if result.status in {"no_job", "success", "empty", "partial"} else 1
+    return output, exit_code
+
+
+def main() -> int:
+    parser = options()
+    args = parser.parse_args()
+    try:
+        settings = Settings()
+    except ValidationError:
+        parser.exit(2, "проверьте локальные настройки BARBEROPT_\n")
+    url = settings.database_url.get_secret_value()
+    if settings.environment != "local" or make_url(url).host not in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }:
+        parser.exit(2, "для этой команды требуется локальная база PostgreSQL\n")
+    engine = create_database_engine(url)
+    try:
+        session_factory = sessionmaker(engine, expire_on_commit=False)
+        if args.command == "run-once":
+            output, exit_code = execute_browser_job(session_factory, args)
+        else:
+            exit_code = 0
+            with session_factory.begin() as session:
+                if args.command == "configure":
+                    output = configure_connection(session, args)
+                elif args.command == "enqueue":
+                    output = enqueue_manually(session, args)
+                else:
+                    output = {
+                        "scheduled_jobs": enqueue_due(session, at=datetime.now(UTC))
+                    }
+    except LocalControlError as error:
+        parser.exit(2, str(error) + "\n")
+    except SQLAlchemyError:
+        parser.exit(2, "не удалось изменить очередь. проверьте PostgreSQL и миграции\n")
+    except ImportError:
+        parser.exit(2, "браузерный модуль недоступен в текущем окружении\n")
+    finally:
+        engine.dispose()
+
+    print(json.dumps(output, default=str, ensure_ascii=False))
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

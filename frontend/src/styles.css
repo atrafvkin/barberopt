@@ -79,3 +79,59 @@ a {
   margin: 0.25rem 0 0;
   color: #a21919;
 }
+
+.control-title {
+  margin-top: 1rem;
+}
+
+.control-branch {
+  margin-block: 1.5rem;
+  padding-block-start: 1rem;
+  border-top: 1px solid #6b6b6b;
+  overflow-wrap: anywhere;
+}
+
+.control-branch h2,
+.control-branch h3 {
+  margin: 0;
+}
+
+.control-data dt {
+  margin-top: 0.75rem;
+  font-weight: 600;
+}
+
+.control-data dd {
+  margin: 0;
+}
+
+.control-detail {
+  display: block;
+}
+
+.control-history {
+  padding-inline-start: 1.5rem;
+}
+
+.control-history li + li {
+  margin-top: 0.5rem;
+}
+
+.control-form {
+  margin-top: 1.25rem;
+}
+
+.control-form select {
+  min-height: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #6b6b6b;
+  border-radius: 0.25rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+
+.control-branch summary {
+  padding-block: 0.55rem;
+  cursor: pointer;
+}

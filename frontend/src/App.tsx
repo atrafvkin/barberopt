@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, Navigate, Route, Routes } from "react-router";
 import { getSession, LoginError, roles, signIn, signOut } from "./auth";
 import type { AccountView, Role } from "./auth";
+import Control from "./dikidi/Control";
 
 const roleTitles = {
   owner: "кабинет владельца",
@@ -63,6 +64,15 @@ function LoginForm({ onLogin }: { onLogin: (account: AccountView) => void }) {
   );
 }
 
+function Forbidden({ role }: { role: Role }) {
+  return (
+    <section aria-labelledby="forbidden-title">
+      <h1 id="forbidden-title">нет доступа</h1>
+      <Link to={`/${role}`} replace>открыть свой кабинет</Link>
+    </section>
+  );
+}
+
 function RoleScreen({
   account,
   role,
@@ -90,19 +100,13 @@ function RoleScreen({
     }
   }
 
-  if (role !== account.role) {
-    return (
-      <section aria-labelledby="forbidden-title">
-        <h1 id="forbidden-title">нет доступа</h1>
-        <Link to={`/${account.role}`} replace>открыть свой кабинет</Link>
-      </section>
-    );
-  }
+  if (role !== account.role) return <Forbidden role={account.role} />;
 
   return (
     <section aria-labelledby="role-title" aria-busy={pending}>
       <h1 id="role-title">{roleTitles[role]}</h1>
       <p className="account">{account.email}</p>
+      {role !== "master" && <p><Link to={`/${role}/dikidi`}>интеграция DIKIDI</Link></p>}
       <button type="button" onClick={logout} disabled={pending}>
         {pending ? "выходим…" : "выйти"}
       </button>
@@ -114,6 +118,7 @@ function RoleScreen({
 export default function App() {
   const [session, setSession] = useState<Session>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
+  const endSession = useCallback(() => setSession({ status: "signed-out" }), []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -165,18 +170,22 @@ export default function App() {
             })} />}
         />
         {roles.map((role) => (
-          <Route
-            key={role}
-            path={`/${role}`}
-            element={account
-              ? <RoleScreen
-                key={role}
-                account={account}
-                role={role}
-                onLogout={() => setSession({ status: "signed-out" })}
-              />
-              : <Navigate to="/login" replace />}
-          />
+          <Fragment key={role}>
+            <Route
+              path={`/${role}`}
+              element={account
+                ? <RoleScreen account={account} role={role} onLogout={endSession} />
+                : <Navigate to="/login" replace />}
+            />
+            <Route
+              path={`/${role}/dikidi`}
+              element={!account
+                ? <Navigate to="/login" replace />
+                : account.role === role && role !== "master"
+                  ? <Control role={role} onExpired={endSession} />
+                  : <Forbidden role={account.role} />}
+            />
+          </Fragment>
         ))}
         <Route path="*" element={<Navigate to={account ? `/${account.role}` : "/login"} replace />} />
       </Routes>

@@ -20,6 +20,7 @@ from barberopt.auth.security import LoginLimiter, password_hasher
 from barberopt.config import Settings
 from barberopt.db import create_database_engine
 from barberopt.errors import APIError, error_response
+from barberopt.integrations.dikidi_control.api import router as dikidi_control_router
 from barberopt.organizations.api import router as organizations_router
 from barberopt.scheduling.api import router as scheduling_router
 
@@ -123,6 +124,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         accounts_router,
         organizations_router,
         scheduling_router,
+        dikidi_control_router,
     ):
         router.include_router(module_router)
     app.include_router(router)

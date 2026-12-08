@@ -97,7 +97,7 @@ async function expectHeading(page, name) {
 async function screenshot(page, directory, name) {
   if (!directory) return;
   await mkdir(directory, { recursive: true });
-  await page.screenshot({ path: join(directory, name + ".png") });
+  await page.screenshot({ path: join(directory, name + ".png"), fullPage: true });
 }
 
 test("технический frontend и PWA в Chrome", { timeout: 90_000 }, async (t) => {
@@ -185,7 +185,14 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
       await expectHeading(page, "нет доступа");
       await page.getByRole("link", { name: "открыть свой кабинет" }).click();
       await expectHeading(page, titles[role]);
-      if (mobile) await screenshot(page, evidence, "master-mobile");
+      if (mobile) {
+        await screenshot(page, evidence, "master-mobile");
+        assert.equal(await page.getByRole("link", { name: "интеграция DIKIDI" }).count(), 0);
+        await page.goto(`${origin}/master/dikidi`);
+        await expectHeading(page, "нет доступа");
+        await page.getByRole("link", { name: "открыть свой кабинет" }).click();
+        await expectHeading(page, titles.master);
+      }
 
       await page.getByRole("button", { name: "выйти", exact: true }).click();
       await expectHeading(page, "вход");
@@ -204,6 +211,90 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
       await expectHeading(page, "не удалось проверить сессию");
       await page.getByRole("button", { name: "повторить" }).click();
       await expectHeading(page, "вход");
+    });
+  }
+
+  if (!liveUrl) {
+    await t.test("контроль DIKIDI, запрос задачи и проверка выгрузки", async (controlTest) => {
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        isMobile: true,
+        hasTouch: true,
+      });
+      controlTest.after(() => context.close());
+      const page = await context.newPage();
+      const id = randomUUID();
+      const day = "2030-01-15";
+      const at = "2030-01-15T12:15:00Z";
+      const sampleFile = Buffer.from("synthetic smoke input");
+      const schedule = {
+        state: "complete", observed_at: at, last_complete_at: at,
+        requested_days: 1, covered_days: 1, fresh: true,
+      };
+      const sample = {
+        period: { start_date: day, end_date: day },
+        connections: [{
+          id, branch_id: randomUUID(), branch_name: "учебный филиал", enabled: true,
+          authorization_required: true, morning_time: "08:00", evening_time: "21:30",
+          last_success_at: at, schedule,
+          visits: { ...schedule, state: "partial", last_complete_at: null, covered_days: 0, fresh: false },
+          jobs: [{
+            id: randomUUID(), mode: "evening", status: "auth_required",
+            attempts: 1, error_code: "auth_required", created_at: at, finished_at: at,
+            start_date: day, end_date: day,
+            events: [{ at, attempt: 1, status: "auth_required", error_code: "auth_required" }],
+          }],
+        }],
+      };
+      let requests = 0;
+      await page.route("**/api/v1/integrations/dikidi/connections**", async (route) => {
+        const request = route.request();
+        if (request.method() === "GET") return route.fulfill({ json: sample });
+        assert.equal(request.headers()["x-barberopt-request"], "1");
+        requests += 1;
+        const url = new URL(request.url());
+        if (url.pathname.endsWith(`/${id}/sync`)) {
+          assert.deepEqual(request.postDataJSON(), { mode: "evening" });
+          return route.fulfill({ json: { state: "queued", job: null } });
+        }
+        assert.ok(url.pathname.endsWith(`/${id}/excel`));
+        assert.deepEqual(Object.fromEntries(url.searchParams), {
+          format: "xlsx", start_date: day, end_date: day,
+        });
+        assert.deepEqual(request.postDataBuffer(), sampleFile);
+        return route.fulfill({
+          json: { status: "partial", error_code: null, counts: { held: 2 },
+            section_quality: { visits: "partial" } },
+        });
+      });
+
+      await page.goto(`${origin}/owner/dikidi`);
+      await expectHeading(page, "вход");
+      await page.getByLabel("электронная почта").fill("owner@barberopt.test");
+      await page.getByLabel("пароль", { exact: true }).fill(password);
+      await page.getByRole("button", { name: "войти", exact: true }).click();
+      await page.getByRole("link", { name: "интеграция DIKIDI" }).click();
+      await expectHeading(page, "интеграция DIKIDI");
+      await expectHeading(page, "учебный филиал");
+      await page.getByText("полный снимок, актуален", { exact: false }).waitFor();
+      await page.getByText("нужен повторный вход в DIKIDI. войдите", { exact: false }).waitFor();
+      await page.getByText("история синхронизаций").click();
+      await page.getByText(/ошибка|нужен повторный вход в DIKIDI/).last().waitFor();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+
+      await page.getByLabel("режим обновления").selectOption("evening");
+      await page.getByRole("button", { name: "запросить обновление" }).click();
+      await page.getByText("задача поставлена в очередь", { exact: true }).waitFor();
+
+      await page.getByLabel("выгрузка XLS или XLSX").setInputFiles({
+        name: "synthetic.xlsx",
+        mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        buffer: sampleFile,
+      });
+      await page.getByRole("button", { name: "загрузить и проверить" }).click();
+      await page.getByText("файл обработан частично. строк на сверку: 2").waitFor();
+      assert.equal(requests, 2);
+      await screenshot(page, evidence, "dikidi-control-mobile");
     });
   }
 
