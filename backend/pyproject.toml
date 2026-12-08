@@ -6,11 +6,16 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
   "alembic>=1.14,<2",
   "argon2-cffi>=23.1,<26",
+  "defusedxml>=0.7.1,<1",
   "fastapi>=0.116,<1",
+  "openpyxl>=3.1.5,<4",
+  "playwright>=1.55,<2",
+  "psutil>=7,<8",
   "psycopg[binary]>=3.2,<4",
   "pydantic-settings>=2.7,<3",
   "sqlalchemy>=2.0.36,<2.1",
   "uvicorn>=0.34,<1",
+  "xlrd>=2.0.2,<3",
 ]
 
 [dependency-groups]
