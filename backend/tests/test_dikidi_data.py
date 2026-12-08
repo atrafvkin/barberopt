@@ -23,6 +23,7 @@ from barberopt.integrations.dikidi_data.models import (
     DikidiProfile,
     DikidiReview,
     DikidiRevision,
+    DikidiRun,
     DikidiVisit,
 )
 from barberopt.integrations.dikidi_data.normalize import InvalidObservation
@@ -32,7 +33,14 @@ from barberopt.integrations.dikidi_data.sync import (
     data_status,
     set_service_category,
 )
-from barberopt.models import Account, Branch, EmployeeBranch, ExternalSource, WorkShift
+from barberopt.models import (
+    Account,
+    Branch,
+    EmployeeBranch,
+    ExternalSource,
+    ImportRun,
+    WorkShift,
+)
 
 DAY = date(2030, 1, 1)
 
@@ -262,20 +270,26 @@ def test_failure_does_not_mutate_data_and_empty_is_explicit(session_factory, sco
         assert failure.error_code == "invalid_visit_interval"
         assert db.get(ExternalSource, applied.source_id).last_success_at == previous_ok
         assert count(db, DikidiVisit) == 1 and count(db, WorkShift) == 2
-        clean_empty = Observation("project-1", DAY, DAY, visits=Section("complete"))
+        empty_day = DAY + timedelta(days=1)
+        clean_empty = Observation(
+            "project-1", empty_day, empty_day, visits=Section("complete")
+        )
         empty = apply(db, scope, clean_empty)
         assert empty.status == "empty" and count(db, DikidiVisit) == 1
+        scope_keys = {
+            "organization_id": scope.org,
+            "branch_id": scope.branch1,
+            "project_id": "project-1",
+        }
         quality = data_status(
-            db,
-            organization_id=scope.org,
-            branch_id=scope.branch1,
-            project_id="project-1",
-            start_date=DAY,
-            end_date=DAY,
+            db, **scope_keys, start_date=empty_day, end_date=empty_day
         )
         assert quality["visits"].state == "empty"
         assert quality["visits"].last_complete_at == clean_empty.captured_at
-        assert quality["schedule"].state == "complete"
+
+        retained = data_status(db, **scope_keys, start_date=DAY, end_date=DAY)
+        assert retained["visits"].state == "complete"
+        assert retained["schedule"].state == "complete"
 
 
 def test_reconciliation_holds_idless_rows_and_versions_late_changes(
@@ -332,3 +346,65 @@ def test_reconciliation_holds_idless_rows_and_versions_late_changes(
             "completed",
             "cancelled",
         ]
+
+
+def test_conflicting_empty_journal_keeps_visits_and_complete_coverage(
+    session_factory, scope
+):
+    conflict_at = datetime.now(UTC)
+    complete_at = conflict_at - timedelta(minutes=1)
+    original = replace(observed(), captured_at=complete_at)
+    empty = Observation(
+        original.project_id,
+        DAY,
+        DAY,
+        captured_at=conflict_at,
+        visits=Section("complete"),
+    )
+
+    with session_factory.begin() as db:
+        bind(db, scope)
+        first = apply(db, scope, original)
+        assert first.status == "success"
+        source = db.get_one(ExternalSource, first.source_id)
+        last_success = source.last_success_at
+        for _ in range(2):
+            held = apply(db, scope, empty)
+            assert held.status == "partial"
+            assert held.section_quality["visits"] == "partial"
+            assert held.counts["held"] == 1
+        assert source.last_success_at == last_success
+        assert count(db, DikidiVisit) == 1
+        visit = db.get_one(DikidiVisit, (first.source_id, "visit-1"))
+        assert visit.status == "completed" and visit.revision == 1
+        review = db.scalars(select(DikidiReview)).one()
+        assert review.day == DAY and review.reason == "empty_visits_conflict"
+        assert review.details == {}
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(DikidiRevision)
+                .where(DikidiRevision.kind == "visit")
+            )
+            == 1
+        )
+
+        # Simulate the former persisted format for a newer contradictory run.
+        legacy = apply(
+            db, scope, replace(empty, captured_at=conflict_at + timedelta(seconds=1))
+        )
+        saved = db.get_one(DikidiRun, legacy.run_id)
+        saved.sections = {**saved.sections, "visits": "empty"}
+        db.get_one(ImportRun, legacy.run_id).status = "empty"
+        quality = data_status(
+            db,
+            organization_id=scope.org,
+            branch_id=scope.branch1,
+            project_id=original.project_id,
+            start_date=DAY,
+            end_date=DAY,
+        )["visits"]
+        assert quality.state == "partial"
+        assert quality.observed_at == conflict_at + timedelta(seconds=1)
+        assert quality.last_complete_at == complete_at
+        assert quality.covered_days == 1

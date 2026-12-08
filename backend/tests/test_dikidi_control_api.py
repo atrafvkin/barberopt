@@ -455,6 +455,32 @@ def test_metrics_return_totals_with_day_specific_journal_coverage(
             assert result["journal"]["requested_days"] == 1
             assert result["journal"]["covered_days"] == int(state == "empty")
 
+        with session_factory.begin() as session:
+            connection = session.get_one(DikidiConnection, scenario.first)
+            conflict = apply_observation(
+                session,
+                **scope,
+                observation=Observation(
+                    project_id=connection.project_id,
+                    start_date=day,
+                    end_date=day,
+                    visits=Section("complete"),
+                ),
+            )
+            assert conflict.status == "partial"
+
+        retained = metrics(day)
+        assert retained["metrics"] == complete["metrics"]
+        journal = retained["journal"]
+        assert journal["state"] == "partial"
+        assert journal["fresh"] is False
+        assert journal["last_complete_at"] == complete["journal"]["last_complete_at"]
+        overview = client.get(
+            BASE, params={"start_date": day.isoformat(), "end_date": day.isoformat()}
+        )
+        assert overview.status_code == 200
+        assert overview.json()["connections"][0]["visits"] == journal
+
 
 def test_local_cli_confirms_cross_branch_employee_and_maps_categories(
     session_factory: sessionmaker[Session],

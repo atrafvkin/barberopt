@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 from hashlib import sha256
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -193,6 +193,23 @@ def _quality(observation: Observation) -> dict[str, Quality]:
         )
         for name in SECTIONS
     }
+
+
+def _stored_visit_days(
+    session: Session, source: ExternalSource, start: date, end: date
+) -> dict[date, datetime]:
+    observations = session.execute(
+        select(DikidiVisit.day, func.min(DikidiVisit.observed_at))
+        .where(
+            DikidiVisit.source_id == source.id,
+            DikidiVisit.organization_id == source.organization_id,
+            DikidiVisit.branch_id == source.branch_id,
+            DikidiVisit.day.between(start, end),
+        )
+        .group_by(DikidiVisit.day)
+        .order_by(DikidiVisit.day)
+    )
+    return dict(observations.all())
 
 
 def _digest(value: dict) -> str:
@@ -605,6 +622,11 @@ class _Import:
             }
         )
         self.store_schedule(accepted_days)
+        if self.quality["visits"] == "empty":
+            for day in _stored_visit_days(
+                self.session, self.source, obs.start_date, obs.end_date
+            ):
+                self.hold("visits", day, "empty_visits_conflict", {}, "empty_slice")
         for index, row in enumerate(obs.visits.rows):
             self.visit(row, index)
         self.session.flush()
@@ -750,6 +772,7 @@ def data_status(
     }
     covered: dict[str, dict[date, datetime]] = {name: {} for name in SECTIONS}
     if source is not None:
+        visit_evidence: dict[date, datetime] | None = None
         runs = session.scalars(
             select(DikidiRun)
             .join(ImportRun, ImportRun.id == DikidiRun.run_id)
@@ -767,9 +790,22 @@ def data_status(
                 state = run.sections[name]
                 if state == "absent":
                     continue
+                if name == "visits" and state == "empty" and visit_evidence is None:
+                    visit_evidence = _stored_visit_days(
+                        session, source, start_date, end_date
+                    )
                 for day in affected:
-                    latest[name].setdefault(day, (state, run.captured_at))
-                    if state in {"complete", "empty"}:
+                    day_state = state
+                    if name == "visits" and state == "empty":
+                        # Older runs may have recorded empty coverage despite
+                        # visit evidence already available at capture time.
+                        observed_at = (
+                            visit_evidence.get(day) if visit_evidence else None
+                        )
+                        if observed_at is not None and observed_at <= run.captured_at:
+                            day_state = "partial"
+                    latest[name].setdefault(day, (day_state, run.captured_at))
+                    if day_state in {"complete", "empty"}:
                         covered[name].setdefault(day, run.captured_at)
             if all(len(covered[name]) == len(days) for name in SECTIONS):
                 break
