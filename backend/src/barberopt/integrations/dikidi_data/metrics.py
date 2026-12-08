@@ -180,7 +180,9 @@ def daily_metrics(
     ]
     statuses = {
         "planned": [row for row in active if row.status == "planned"],
-        "confirmed_bookings": [row for row in active if row.status == "confirmed"],
+        "confirmed_bookings": [
+            row for row in active if row.status == "confirmed" and _verified(row)
+        ],
         "no_shows": [row for row in active if row.status == "no_show"],
         "cancellations": [row for row in active if row.status == "cancelled"],
         "unknown_statuses": [

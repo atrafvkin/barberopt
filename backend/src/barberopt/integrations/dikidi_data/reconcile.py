@@ -46,6 +46,8 @@ class ImportPreview:
     would_update: int
     reasons: dict[str, int]
     items: tuple[PreviewItem, ...]
+    covered_days: int | None
+    missing_days: int | None
 
 
 def employee_ids(session: Session, source: ExternalSource) -> dict[str, UUID]:
@@ -188,6 +190,8 @@ def build_preview(
                     decision.reason,
                 )
             )
+    requested = (observation.end_date - observation.start_date).days + 1
+    covered = len(observation.file_days) if observation.file_days is not None else None
     return ImportPreview(
         candidates=len(observation.visits.rows),
         matched=decisions["matched"],
@@ -197,4 +201,6 @@ def build_preview(
         would_update=decisions["update"],
         reasons=dict(reasons),
         items=tuple(items),
+        covered_days=covered,
+        missing_days=requested - covered if covered is not None else None,
     )

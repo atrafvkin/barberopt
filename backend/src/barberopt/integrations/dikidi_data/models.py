@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     String,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -52,6 +53,28 @@ class DikidiProfile(Timestamped, Base):
     external_id: Mapped[str] = mapped_column(String(160), primary_key=True)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     details: Mapped[dict] = mapped_column(JSONB)
+
+
+class DikidiExcelEmployeeAlias(Base):
+    __tablename__ = "dikidi_excel_employee_aliases"
+    __table_args__ = (
+        CheckConstraint("kind = 'employee'", name="ck_dikidi_excel_alias_kind"),
+        UniqueConstraint("source_id", "header", name="uq_dikidi_excel_alias_header"),
+        ForeignKeyConstraint(
+            ("source_id", "kind", "employee_external_id"),
+            (
+                "external_identities.source_id",
+                "external_identities.kind",
+                "external_identities.external_id",
+            ),
+            name="fk_dikidi_excel_alias_employee",
+        ),
+    )
+
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    employee_external_id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(12), server_default="employee")
+    header: Mapped[str] = mapped_column(String(160))
 
 
 class DikidiCategoryRule(Base):
