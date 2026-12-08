@@ -87,6 +87,7 @@ class VisitObservation:
     discount_minor: int | None = None
     employee_label: str | None = field(default=None, repr=False)
     reference: str | None = None
+    services_complete: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -135,7 +135,7 @@ def _store_record(
     return RecordResult(kind, record.external_id, entity.id, action, previous, digest)
 
 
-def _store_snapshot(
+def store_snapshot(
     session: Session,
     source: ExternalSource,
     snapshot: SourceSnapshot,
@@ -222,7 +222,7 @@ def _store_snapshot(
     return [*branches.values(), *employees.values(), *services, *shifts]
 
 
-def _lock_source(session: Session, organization_id: UUID, key: str) -> ExternalSource:
+def lock_source(session: Session, organization_id: UUID, key: str) -> ExternalSource:
     session.execute(
         insert(ExternalSource)
         .values(organization_id=organization_id, key=key)
@@ -250,7 +250,7 @@ def synchronize(
     The PostgreSQL source lock orders both retrieval and writes for the same source.
     Omitted records and empty snapshots preserve the previous local data.
     """
-    source = _lock_source(session, organization_id, source_key)
+    source = lock_source(session, organization_id, source_key)
     started_at = datetime.now(UTC)
     results: list[RecordResult] = []
     error_code = None
@@ -259,7 +259,7 @@ def synchronize(
         snapshot = normalize_snapshot(adapter.fetch_snapshot())
         if not snapshot.is_empty:
             with session.begin_nested():
-                results = _store_snapshot(session, source, snapshot, bindings or {})
+                results = store_snapshot(session, source, snapshot, bindings or {})
                 session.flush()
     except SourceReadError:
         error_code = "source_unavailable"
