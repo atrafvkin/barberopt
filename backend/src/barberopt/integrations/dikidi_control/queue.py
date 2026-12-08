@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -12,7 +13,14 @@ from barberopt.integrations.dikidi_control.models import DikidiConnection, Dikid
 MOSCOW = ZoneInfo("Europe/Moscow")
 MAX_ATTEMPTS = 3
 LEASE_TIME = timedelta(minutes=6)
+QUEUE_TTL = timedelta(hours=24)
 ACTIVE_STATUSES = ("queued", "running")
+SYNC_FIELDS = {
+    "employees": ("list", "details"),
+    "schedule": ("list", "details"),
+    "services": ("list", "details"),
+    "visits": ("local", "details", "statuses"),
+}
 
 
 class Mode(StrEnum):
@@ -37,6 +45,9 @@ class Period:
 
     def contains(self, other: "Period") -> bool:
         return self.start <= other.start and self.end >= other.end
+
+    def overlaps(self, other: "Period") -> bool:
+        return self.start <= other.end and other.start <= self.end
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,17 +115,25 @@ def enqueue(
             DikidiSyncJob.status.in_(ACTIVE_STATUSES),
         )
     )
+    if active is not None and active.status == "queued" and _expired(active, at):
+        record_failure(active, at=at, code="queue_expired", retry=False)
+        session.flush()
+        active = None
     if active is not None:
+        if scheduled_date is not None and active.status == "running":
+            raise PeriodBusy()
         active_period = Period(active.start_date, active.end_date)
         if not active_period.contains(period):
-            if active.status == "running":
+            if active.status == "running" or not active_period.overlaps(period):
                 raise PeriodBusy()
             start = min(active.start_date, period.start)
             end = max(active.end_date, period.end)
             if (end - start).days >= 31:
                 raise PeriodBusy()
             active.start_date, active.end_date = start, end
-        if scheduled_date is not None and active.scheduled_date is None:
+        if scheduled_date is not None and (
+            active.scheduled_date is None or active.scheduled_date < scheduled_date
+        ):
             active.scheduled_date = scheduled_date
         if allow_auth_retry:
             active.allow_auth_retry = True
@@ -128,6 +147,7 @@ def enqueue(
         end_date=period.end,
         scheduled_date=scheduled_date,
         status="queued",
+        created_at=at,
         available_at=at,
         allow_auth_retry=allow_auth_retry,
     )
@@ -139,7 +159,6 @@ def enqueue(
 def enqueue_due(session: Session, *, at: datetime) -> int:
     local = at.astimezone(MOSCOW)
     day = local.date()
-    local_time = local.time()
     connections = session.scalars(
         select(DikidiConnection)
         .where(
@@ -155,21 +174,30 @@ def enqueue_due(session: Session, *, at: datetime) -> int:
             (Mode.MORNING, connection.morning_time),
             (Mode.EVENING, connection.evening_time),
         ):
-            if clock is None or local_time < clock:
+            if clock is None:
+                continue
+            # Only the most recent slot is eligible for catch-up. Do not fetch
+            # a scheduled day from before the connection was configured.
+            due_day = day if local.time() >= clock else day - timedelta(days=1)
+            if due_day < connection.created_at.astimezone(MOSCOW).date():
                 continue
             try:
                 result = enqueue(
                     session,
                     connection,
                     mode=mode,
-                    period=default_period(mode, day),
+                    period=default_period(mode, due_day),
                     at=at,
-                    scheduled_date=day,
+                    scheduled_date=due_day,
                 )
             except PeriodBusy:
                 continue
             created += result.created
     return created
+
+
+def _expired(job: DikidiSyncJob, at: datetime) -> bool:
+    return job.created_at + QUEUE_TTL <= at
 
 
 def _available(at: datetime):
@@ -195,9 +223,7 @@ def _record_event(
     job.events = [*job.events, event]
 
 
-def claim_next(
-    session: Session, *, at: datetime, connection_id: UUID | None = None
-) -> Claim | None:
+def _eligible_connections(at: datetime, connection_id: UUID | None):
     eligible = exists(
         select(DikidiSyncJob.id).where(
             DikidiSyncJob.connection_id == DikidiConnection.id,
@@ -206,6 +232,7 @@ def claim_next(
                 DikidiConnection.authorization_required.is_(False),
                 DikidiSyncJob.allow_auth_retry.is_(True),
                 DikidiSyncJob.status == "running",
+                DikidiSyncJob.created_at <= at - QUEUE_TTL,
             ),
         )
     )
@@ -223,75 +250,97 @@ def claim_next(
     )
     if connection_id is not None:
         query = query.where(DikidiConnection.id == connection_id)
-    connection = session.scalar(
-        query.order_by(DikidiConnection.id)
+    return query
+
+
+def has_pending(
+    session: Session, *, at: datetime, connection_id: UUID | None = None
+) -> bool:
+    return bool(
+        session.scalar(select(_eligible_connections(at, connection_id).exists()))
+    )
+
+
+def claim_next(
+    session: Session, *, at: datetime, connection_id: UUID | None = None
+) -> Claim | None:
+    query = (
+        _eligible_connections(at, connection_id)
+        .order_by(DikidiConnection.id)
         .limit(1)
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
     )
-    if connection is None or not connection.enabled:
-        return None
-
-    # Recheck the live lease after acquiring the branch lock, using a fresh read.
-    branch_jobs = select(DikidiSyncJob).where(
-        DikidiSyncJob.connection_id == connection.id
-    )
-    live_job = branch_jobs.where(
-        DikidiSyncJob.status == "running", DikidiSyncJob.lease_until > at
-    )
-    if session.scalar(select(live_job.exists())):
-        return None
-
-    available = branch_jobs.where(_available(at))
-    if connection.authorization_required:
-        available = available.where(
-            or_(
-                DikidiSyncJob.allow_auth_retry.is_(True),
-                DikidiSyncJob.status == "running",
-            )
+    while (connection := session.scalar(query)) is not None:
+        # Recheck after the branch lock to fence jobs selected concurrently.
+        branch_jobs = select(DikidiSyncJob).where(
+            DikidiSyncJob.connection_id == connection.id
         )
-
-    jobs = session.scalars(
-        available.order_by(
-            (DikidiSyncJob.status != "running"),
-            DikidiSyncJob.available_at,
-            DikidiSyncJob.id,
+        live_job = branch_jobs.where(
+            DikidiSyncJob.status == "running", DikidiSyncJob.lease_until > at
         )
-    )
-    for job in jobs:
-        if job.status == "running":
-            record_failure(job, at=at, code="lease_expired", retry=True, immediate=True)
-            if job.status != "queued":
-                continue
-        if connection.authorization_required and not job.allow_auth_retry:
+        if not connection.enabled or session.scalar(select(live_job.exists())):
             continue
 
-        job.status = "running"
-        job.attempts += 1
-        job.error_code = None
-        job.lease_token = uuid4()
-        job.lease_until = at + LEASE_TIME
-        _record_event(job, "running", at)
-        session.flush()
-        return Claim(
-            job.id,
-            connection.id,
-            connection.organization_id,
-            connection.branch_id,
-            connection.project_id,
-            Mode(job.mode),
-            Period(job.start_date, job.end_date),
-            job.lease_token,
+        available = branch_jobs.where(_available(at))
+        if connection.authorization_required:
+            available = available.where(
+                or_(
+                    DikidiSyncJob.allow_auth_retry.is_(True),
+                    DikidiSyncJob.status == "running",
+                    DikidiSyncJob.created_at <= at - QUEUE_TTL,
+                )
+            )
+        jobs = session.scalars(
+            available.order_by(
+                (DikidiSyncJob.status != "running"),
+                DikidiSyncJob.available_at,
+                DikidiSyncJob.id,
+            )
         )
+        for job in jobs:
+            if _expired(job, at):
+                record_failure(job, at=at, code="queue_expired", retry=False)
+                continue
+            if job.status == "running":
+                record_failure(
+                    job, at=at, code="lease_expired", retry=True, immediate=True
+                )
+                if job.status != "queued":
+                    continue
+            if connection.authorization_required and not job.allow_auth_retry:
+                continue
+
+            job.status = "running"
+            job.attempts += 1
+            job.error_code = None
+            job.lease_token = uuid4()
+            job.lease_until = at + LEASE_TIME
+            _record_event(job, "running", at)
+            session.flush()
+            return Claim(
+                job.id,
+                connection.id,
+                connection.organization_id,
+                connection.branch_id,
+                connection.project_id,
+                Mode(job.mode),
+                Period(job.start_date, job.end_date),
+                job.lease_token,
+            )
+        session.flush()
     return None
 
 
 def current_claim(
-    session: Session, claim: Claim, *, at: datetime
+    session: Session, claim: Claim, *, now: Callable[[], datetime]
 ) -> tuple[DikidiConnection, DikidiSyncJob] | None:
     connection = lock_connection(session, claim.connection_id)
     if connection is None:
         return None
+    # A previous import or configuration change can hold this row lock.
+    # Measure after waiting so a finishing worker cannot use an expired claim.
+    at = now()
     job = session.scalar(
         select(DikidiSyncJob)
         .where(

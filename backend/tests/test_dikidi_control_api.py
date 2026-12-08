@@ -10,7 +10,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from barberopt.auth.models import Role
@@ -18,20 +18,30 @@ from barberopt.bootstrap import DEMO_ACCOUNTS, bootstrap_demo
 from barberopt.config import Settings
 from barberopt.integrations.dikidi_control.api import UPLOAD_LIMIT
 from barberopt.integrations.dikidi_control.models import DikidiConnection
-from barberopt.integrations.dikidi_control.queue import MOSCOW
+from barberopt.integrations.dikidi_control.queue import (
+    MOSCOW,
+    Mode,
+    Period,
+    enqueue,
+    lock_connection,
+)
+from barberopt.integrations.dikidi_control.worker import CollectionFailure, run_one
 from barberopt.integrations.dikidi_data.catalog import load_rules
 from barberopt.integrations.dikidi_data.contracts import (
+    DayEvidence,
     Observation,
     Section,
     ServiceLine,
     VisitObservation,
 )
+from barberopt.integrations.dikidi_data.models import DikidiReview
 from barberopt.integrations.dikidi_data.sync import (
     apply_observation,
     bind_employee,
+    excel_employee_bindings,
     scoped_source,
 )
-from barberopt.integrations.models import ExternalIdentity
+from barberopt.integrations.models import ExternalIdentity, ImportRun
 from barberopt.main import create_app
 from barberopt.organizations.models import Branch, Organization
 from barberopt.staff.models import Employee, EmployeeBranch
@@ -208,7 +218,17 @@ def test_freshness_uses_complete_coverage_and_on_demand_coalesces(
                 start_date=day,
                 end_date=day,
                 captured_at=at,
-                visits=Section(state="complete"),
+                visits=Section(
+                    state="complete",
+                    evidence=(
+                        DayEvidence(
+                            day,
+                            scope_confirmed=True,
+                            list_complete=True,
+                            listed_count=0,
+                        ),
+                    ),
+                ),
             ),
         )
         assert result.status == "empty"
@@ -222,7 +242,12 @@ def test_freshness_uses_complete_coverage_and_on_demand_coalesces(
         ).json()["connections"]
         assert connection["visits"]["fresh"] is True
         assert connection["visits"]["state"] == "empty"
+        assert connection["visits"]["fields"]["statuses"]["fresh"] is True
+        assert (
+            connection["visits"]["fields"]["cancellations"]["availability"] == "partial"
+        )
         assert connection["schedule"]["state"] == "absent"
+        assert connection["services"]["availability"] == "unavailable"
         response = client.post(
             f"{BASE}/{operator_scenario.first}/sync",
             headers=MUTATION,
@@ -238,7 +263,10 @@ def test_freshness_uses_complete_coverage_and_on_demand_coalesces(
 
 
 def test_excel_raw_bound_errors_and_safe_partial_import(
-    postgres_url: str, operator_scenario: Scenario, caplog: pytest.LogCaptureFixture
+    postgres_url: str,
+    session_factory: sessionmaker[Session],
+    operator_scenario: Scenario,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     marker = token_urlsafe(24)
     phone = "+7" + "0" * 10
@@ -254,6 +282,15 @@ def test_excel_raw_bound_errors_and_safe_partial_import(
     book.close()
     url = f"{BASE}/{operator_scenario.first}/excel"
     params = {"format": "xlsx", "start_date": "2026-12-08", "end_date": "2026-12-08"}
+
+    def import_counts():
+        with session_factory() as session:
+            return tuple(
+                session.scalar(select(func.count()).select_from(model))
+                for model in (ImportRun, DikidiReview)
+            )
+
+    before = import_counts()
     with TestClient(
         create_app(Settings(database_url=postgres_url, environment="local"))
     ) as client:
@@ -281,6 +318,32 @@ def test_excel_raw_bound_errors_and_safe_partial_import(
             url, params=params, headers=UPLOAD, content=marker.encode()
         )
         assert invalid.status_code == 422
+        preview_url = f"{url}/preview"
+        assert (
+            client.post(
+                preview_url, params=params, content=buffer.getvalue()
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                f"{BASE}/{operator_scenario.masked}/excel/preview",
+                params=params,
+                headers=UPLOAD,
+                content=buffer.getvalue(),
+            ).status_code
+            == 404
+        )
+        preview = client.post(
+            preview_url, params=params, headers=UPLOAD, content=buffer.getvalue()
+        )
+        assert preview.status_code == 200
+        assert preview.headers["cache-control"] == "no-store"
+        assert preview.json()["candidates"] == 1
+        assert preview.json()["held"] == 1
+        assert preview.json()["would_create"] == 0
+        assert preview.json()["items"][0]["decision"] == "held"
+        assert import_counts() == before
         uploaded = client.post(
             url, params=params, headers=UPLOAD, content=buffer.getvalue()
         )
@@ -295,8 +358,13 @@ def test_excel_raw_bound_errors_and_safe_partial_import(
             "counts",
             "section_quality",
         }
-        assert marker not in invalid.text + uploaded.text + caplog.text
-        assert phone not in uploaded.text + caplog.text
+        assert marker not in invalid.text + preview.text + uploaded.text + caplog.text
+        assert phone not in preview.text + uploaded.text + caplog.text
+        overview = client.get(
+            BASE,
+            params={"start_date": params["start_date"], "end_date": params["end_date"]},
+        )
+        assert overview.json()["connections"][0]["review_count"] == 1
 
 
 def test_metrics_respect_role_branch_and_employee_membership(
@@ -359,10 +427,13 @@ def test_metrics_return_totals_with_day_specific_journal_coverage(
                 "demo-employee",
                 datetime.combine(day, time(10), MOSCOW),
                 status="completed",
+                status_observed=True,
+                services_complete=True,
+                services_fulfilled=True,
                 services=(
-                    ServiceLine("Стрижка Барбер"),
-                    ServiceLine("Камуфляж головы"),
-                    ServiceLine("Камуфляж бороды"),
+                    ServiceLine("Стрижка Барбер", quantity=1),
+                    ServiceLine("Камуфляж головы", quantity=1),
+                    ServiceLine("Камуфляж бороды", quantity=1),
                 ),
                 amount_minor=120_000,
             ),
@@ -371,6 +442,8 @@ def test_metrics_return_totals_with_day_specific_journal_coverage(
                 "demo-employee",
                 datetime.combine(day, time(11), MOSCOW),
                 status="planned",
+                status_observed=True,
+                services_complete=True,
                 services=(ServiceLine("Камуфляж головы"),),
                 amount_minor=60_000,
             ),
@@ -379,6 +452,8 @@ def test_metrics_return_totals_with_day_specific_journal_coverage(
                 "demo-employee",
                 datetime.combine(day, time(12), MOSCOW),
                 status="no_show",
+                status_observed=True,
+                services_complete=True,
                 services=(ServiceLine("Камуфляж бороды"),),
                 amount_minor=30_000,
             ),
@@ -387,11 +462,29 @@ def test_metrics_return_totals_with_day_specific_journal_coverage(
                 "demo-employee",
                 datetime.combine(day, time(13), MOSCOW),
                 status="cancelled",
+                status_observed=True,
+                services_complete=True,
             ),
         )
+        proof = DayEvidence(
+            day,
+            scope_confirmed=True,
+            list_complete=True,
+            details_complete=True,
+            statuses_complete=True,
+            cancellations_covered=True,
+            listed_count=len(visits),
+        )
+        empty_proof = DayEvidence(
+            empty_day,
+            scope_confirmed=True,
+            list_complete=True,
+            cancellations_covered=True,
+            listed_count=0,
+        )
         for observed_day, section, expected_status in (
-            (day, Section("complete", visits), "success"),
-            (empty_day, Section("complete"), "empty"),
+            (day, Section("complete", visits, (proof,)), "success"),
+            (empty_day, Section("complete", evidence=(empty_proof,)), "empty"),
             (partial_day, Section("partial"), "partial"),
         ):
             result = apply_observation(
@@ -425,7 +518,7 @@ def test_metrics_return_totals_with_day_specific_journal_coverage(
 
         complete = metrics(day)
         assert set(complete) == {"metrics", "journal"}
-        assert complete["metrics"] == {
+        expected = {
             "employee_id": str(scenario.first_employee),
             "day": day.isoformat(),
             "visits": 4,
@@ -440,6 +533,9 @@ def test_metrics_return_totals_with_day_specific_journal_coverage(
             "quoted_cost_minor": 210_000,
             "priced_visits": 3,
         }
+        assert {k: complete["metrics"][k] for k in expected} == expected
+        assert complete["metrics"]["measures"]["arrived"]["value"] == 1
+        assert complete["metrics"]["measures"]["head_camouflages"]["known_minimum"] == 1
         assert complete["journal"]["state"] == "complete"
         assert complete["journal"]["covered_days"] == 1
 
@@ -451,6 +547,9 @@ def test_metrics_return_totals_with_day_specific_journal_coverage(
             result = metrics(observed_day)
             assert result["metrics"]["visits"] == 0
             assert result["metrics"]["quoted_cost_minor"] is None
+            assert result["metrics"]["measures"]["visits"]["value"] == (
+                0 if state == "empty" else None
+            )
             assert result["journal"]["state"] == state
             assert result["journal"]["requested_days"] == 1
             assert result["journal"]["covered_days"] == int(state == "empty")
@@ -470,7 +569,9 @@ def test_metrics_return_totals_with_day_specific_journal_coverage(
             assert conflict.status == "partial"
 
         retained = metrics(day)
-        assert retained["metrics"] == complete["metrics"]
+        assert {k: retained["metrics"][k] for k in expected} == expected
+        assert retained["metrics"]["measures"]["visits"]["known_minimum"] == 4
+        assert retained["metrics"]["measures"]["visits"]["value"] is None
         journal = retained["journal"]
         assert journal["state"] == "partial"
         assert journal["fresh"] is False
@@ -508,6 +609,7 @@ def test_local_cli_confirms_cross_branch_employee_and_maps_categories(
         )
 
     external_id = "confirmed-other-branch-id"
+    excel_header = "Учебный заголовок"
     for _ in range(2):
         bound = mapping(
             "bind-employee",
@@ -515,10 +617,13 @@ def test_local_cli_confirms_cross_branch_employee_and_maps_categories(
             external_id,
             "--employee-id",
             str(scenario.first_employee),
+            "--excel-header",
+            excel_header,
         )
         assert bound.returncode == 0
         assert json.loads(bound.stdout)["status"] == "employee_bound"
         assert external_id not in bound.stdout
+        assert excel_header not in bound.stdout + bound.stderr
     conflict = mapping(
         "bind-employee",
         "--external-employee-id",
@@ -559,6 +664,12 @@ def test_local_cli_confirms_cross_branch_employee_and_maps_categories(
         assert source is not None
         identity = session.get(ExternalIdentity, (source.id, "employee", external_id))
         assert identity is not None and identity.internal_id == scenario.first_employee
+        assert excel_employee_bindings(
+            session,
+            organization_id=connection.organization_id,
+            branch_id=connection.branch_id,
+            project_id=connection.project_id,
+        ) == {excel_header.casefold(): external_id}
         membership = session.get(
             EmployeeBranch,
             (connection.organization_id, scenario.first_employee, connection.branch_id),
@@ -574,3 +685,147 @@ def test_local_cli_confirms_cross_branch_employee_and_maps_categories(
             "id:demo-service-id": "beard_camouflage",
             "name:учебная услуга": "haircut",
         }
+
+
+def test_status_distinguishes_last_browser_attempt_and_complete_read(
+    postgres_url: str,
+    session_factory: sessionmaker[Session],
+    operator_scenario: Scenario,
+) -> None:
+    at = datetime.now(UTC)
+    day = at.astimezone(MOSCOW).date()
+    old = at - timedelta(hours=3)
+
+    def queue(mode, scheduled_at):
+        with session_factory.begin() as session:
+            connection = lock_connection(session, operator_scenario.first)
+            assert connection is not None
+            enqueue(
+                session, connection, mode=mode, period=Period(day, day), at=scheduled_at
+            )
+
+    queue(Mode.EVENING, old)
+
+    def collect(claim):
+        return Observation(
+            project_id=claim.project_id,
+            start_date=day,
+            end_date=day,
+            captured_at=old,
+            visits=Section(
+                "complete",
+                evidence=(
+                    DayEvidence(
+                        day, scope_confirmed=True, list_complete=True, listed_count=0
+                    ),
+                ),
+            ),
+        )
+
+    assert run_one(session_factory, collect, now=lambda: old).status == "empty"
+    queue(Mode.MORNING, at)
+
+    def denied(_claim):
+        raise CollectionFailure("access_denied")
+
+    stopped = run_one(session_factory, denied, now=lambda: at)
+    assert stopped.status == "auth_required"
+    with TestClient(
+        create_app(Settings(database_url=postgres_url, environment="local"))
+    ) as client:
+        authenticate(client, Role.ADMIN, operator_scenario)
+        response = client.get(
+            BASE, params={"start_date": day.isoformat(), "end_date": day.isoformat()}
+        )
+        assert response.status_code == 200
+        (state,) = response.json()["connections"]
+        assert datetime.fromisoformat(state["last_completed_at"]) == at
+        assert datetime.fromisoformat(state["last_attempted_at"]) == at
+        assert datetime.fromisoformat(state["last_success_at"]) == old
+        assert datetime.fromisoformat(state["last_authorized_at"]) == old
+        assert state["authorization_issue"] == "access_denied"
+        assert state["visits"]["availability"] == "stale"
+        assert state["visits"]["state"] == "empty"
+        assert state["services"]["availability"] == "unavailable"
+        assert state["excel_recommended"] is True
+
+
+def test_excel_previews_scoped_header_and_gaps_without_creating_visits(
+    postgres_url: str,
+    session_factory: sessionmaker[Session],
+    operator_scenario: Scenario,
+) -> None:
+    scenario = operator_scenario
+    day = date(2026, 12, 8)
+    next_day = day + timedelta(days=1)
+    label = "Демо заголовок"
+    external_id = "confirmed-synthetic-id"
+    starts_at = datetime.combine(day, time(10), MOSCOW)
+    with session_factory.begin() as session:
+        connection = session.get_one(DikidiConnection, scenario.first)
+        scope = {
+            "organization_id": connection.organization_id,
+            "branch_id": connection.branch_id,
+        }
+        bind_employee(
+            session,
+            **scope,
+            project_id=connection.project_id,
+            employee_external_id=external_id,
+            employee_id=scenario.first_employee,
+            excel_header=label,
+        )
+        apply_observation(
+            session,
+            **scope,
+            observation=Observation(
+                project_id=connection.project_id,
+                start_date=day,
+                end_date=day,
+                visits=Section(
+                    "partial",
+                    (
+                        VisitObservation(
+                            "scoped-visit",
+                            external_id,
+                            starts_at,
+                            ends_at=starts_at + timedelta(minutes=30),
+                            services=(ServiceLine("Стрижка Барбер"),),
+                            services_complete=True,
+                            amount_minor=80_000,
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "08.12.2026"
+    sheet["B1"] = label
+    sheet["A2"] = "10:00"
+    sheet["A3"] = "10:05"
+    sheet["B2"] = "10:00 - 10:30    (800 RUB)\nСинтетический клиент\n1) Стрижка Барбер"
+    buffer = BytesIO()
+    book.save(buffer)
+    book.close()
+    with TestClient(
+        create_app(Settings(database_url=postgres_url, environment="local"))
+    ) as client:
+        authenticate(client, Role.ADMIN, scenario)
+        response = client.post(
+            f"{BASE}/{scenario.first}/excel/preview",
+            params={
+                "format": "xlsx",
+                "start_date": day.isoformat(),
+                "end_date": next_day.isoformat(),
+            },
+            headers=UPLOAD,
+            content=buffer.getvalue(),
+        )
+        assert response.status_code == 200, response.json().get("error")
+        details = response.json()
+        assert details["would_create"] == 0
+        assert details["matched"] == 1
+        assert (details["covered_days"], details["missing_days"]) == (1, 1)
+        assert label not in response.text and external_id not in response.text

@@ -229,18 +229,27 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
       const otherDay = "2030-01-13";
       const at = "2030-01-15T12:15:00Z";
       const sampleFile = Buffer.from("synthetic smoke input");
-      const schedule = {
+      const complete = {
         state: "complete", observed_at: at, last_complete_at: at,
-        requested_days: 1, covered_days: 1, fresh: true,
+        requested_days: 1, covered_days: 1, fresh: true, availability: "fresh",
       };
+      const unavailable = {
+        ...complete, state: "absent", observed_at: null, last_complete_at: null,
+        covered_days: 0, fresh: false, availability: "unavailable",
+      };
+      const partial = { ...unavailable, state: "partial", observed_at: at, availability: "partial" };
+      const schedule = { ...complete, fields: {} };
       const sample = {
         period: { start_date: day, end_date: day },
         connections: [{
           id, branch_id: randomUUID(), branch_name: "учебный филиал", enabled: true,
-          authorization_required: true, morning_time: "08:00", evening_time: "21:30",
-          last_success_at: at, schedule,
-          visits: { ...schedule, state: "partial", last_complete_at: null, covered_days: 0, fresh: false },
-          jobs: [{
+          authorization_required: true, authorization_issue: "auth_required",
+          morning_time: "08:00", evening_time: "21:30",
+          last_attempted_at: at, last_completed_at: at, last_authorized_at: null, last_success_at: null,
+          employees: { ...complete, fresh: false, availability: "stale", fields: {} },
+          schedule, services: { ...partial, fields: {} },
+          visits: { ...partial, fields: { statuses: partial } },
+          review_count: 2, excel_recommended: true, jobs: [{
             id: randomUUID(), mode: "evening", status: "auth_required",
             attempts: 1, error_code: "auth_required", created_at: at, finished_at: at,
             start_date: day, end_date: day,
@@ -250,6 +259,8 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
       };
       const statusQueries = [];
       let requests = 0;
+      let previews = 0;
+      let applied = 0;
       await page.route("**/api/v1/integrations/dikidi/connections**", async (route) => {
         const request = route.request();
         const url = new URL(request.url());
@@ -260,7 +271,7 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
           const connection = sample.connections[0];
           const visits = requestedDay === pilotDay
             ? { ...schedule, state: "empty" }
-            : { ...connection.visits, state: "absent", observed_at: null };
+            : { ...unavailable, fields: {} };
           return route.fulfill({
             json: {
               period: { start_date: requestedDay, end_date: requestedDay },
@@ -274,11 +285,21 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
           assert.deepEqual(request.postDataJSON(), { mode: "evening" });
           return route.fulfill({ json: { state: "queued", job: null } });
         }
-        assert.ok(url.pathname.endsWith(`/${id}/excel`));
         assert.deepEqual(Object.fromEntries(url.searchParams), {
           format: "xlsx", start_date: day, end_date: day,
         });
         assert.deepEqual(request.postDataBuffer(), sampleFile);
+        if (url.pathname.endsWith(`/${id}/excel/preview`)) {
+          previews += 1;
+          return route.fulfill({
+            json: { candidates: 2, matched: 0, held: 2, conflicts: 1, would_create: 0,
+              would_update: 0, reasons: { employee_mapping_required: 1, visit_channel_conflict: 1 }, covered_days: 1, missing_days: 0,
+              items: [{ row: "1:r2-c2", decision: "held", reason: "employee_mapping_required" }],
+            },
+          });
+        }
+        assert.ok(url.pathname.endsWith(`/${id}/excel`));
+        applied += 1;
         return route.fulfill({
           json: { status: "partial", error_code: null, counts: { held: 2 },
             section_quality: { visits: "partial" } },
@@ -294,6 +315,10 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
       await expectHeading(page, "интеграция DIKIDI");
       await expectHeading(page, "учебный филиал");
       await page.getByText("полный снимок, актуален", { exact: false }).waitFor();
+      await page.getByText("полный снимок, устарел", { exact: false }).waitFor();
+      await page.getByText("статусы визитов · неполные данные", { exact: false }).waitFor();
+      await page.getByText("каталог услуг", { exact: true }).waitFor();
+      await page.getByText("расхождения на сверку за выбранную дату", { exact: true }).waitFor();
       await page.getByText("нужен повторный вход в DIKIDI. войдите", { exact: false }).waitFor();
       await page.getByText("история синхронизаций").click();
       await page.getByText(/ошибка|нужен повторный вход в DIKIDI/).last().waitFor();
@@ -331,9 +356,25 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
         mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         buffer: sampleFile,
       });
-      await page.getByRole("button", { name: "загрузить и проверить" }).click();
+      const previewFile = page.getByRole("button", { name: "проверить файл" });
+      const confirmFile = page.getByRole("button", { name: "подтвердить импорт" });
+      await previewFile.click();
+      await page.getByText("проверка файла завершена. строк проверено: 2").waitFor();
+      assert.equal(previews, 1);
+      assert.equal(applied, 0);
+      await page.getByText("дней в файле 1, пропущено в выбранном периоде 0").waitFor();
+      await page.getByText("строки проверки", { exact: true }).click();
+      await page.getByText("нужно сопоставить заголовок с мастером", { exact: true }).waitFor();
+      await screenshot(page, evidence, "dikidi-excel-preview-mobile");
+      await page.getByLabel("конец периода").fill(pilotDay);
+      assert.equal(await confirmFile.count(), 0);
+      await page.getByLabel("конец периода").fill(day);
+      await previewFile.click();
+      await confirmFile.click();
       await page.getByText("файл обработан частично. строк на сверку: 2").waitFor();
-      assert.equal(requests, 2);
+      assert.equal(previews, 2);
+      assert.equal(applied, 1);
+      assert.equal(requests, 4);
       await screenshot(page, evidence, "dikidi-control-mobile");
     });
   }
