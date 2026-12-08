@@ -8,6 +8,9 @@ import { test } from "node:test";
 import { chromium } from "playwright-core";
 import { preview } from "vite";
 
+const sessionCookieName = "barberopt_session";
+const sessionCookiePath = "/api/v1";
+
 const titles = {
   owner: "кабинет владельца",
   admin: "кабинет администратора",
@@ -38,7 +41,10 @@ function syntheticBackend(accounts, password) {
 
   return createServer(async (request, response) => {
     try {
-      const sessionId = /(?:^|;\s*)test_session=([^;]+)/.exec(request.headers.cookie ?? "")?.[1];
+      const sessionEntry = request.headers.cookie
+        ?.split(/;\s*/)
+        .find((cookie) => cookie.startsWith(`${sessionCookieName}=`));
+      const sessionId = sessionEntry?.slice(sessionCookieName.length + 1);
       if (request.method === "GET" && request.url === "/api/v1/auth/me") {
         const account = sessions.get(sessionId);
         return account ? reply(response, 200, account) : reply(response, 401);
@@ -57,13 +63,13 @@ function syntheticBackend(accounts, password) {
 
         const newSession = randomUUID();
         sessions.set(newSession, account);
-        response.setHeader("Set-Cookie", `test_session=${newSession}; Path=/; HttpOnly; SameSite=Strict`);
+        response.setHeader("Set-Cookie", `${sessionCookieName}=${newSession}; Path=${sessionCookiePath}; HttpOnly; SameSite=Strict`);
         return reply(response, 200, account);
       }
 
       if (request.method === "POST" && request.url === "/api/v1/auth/logout") {
         sessions.delete(sessionId);
-        response.setHeader("Set-Cookie", "test_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
+        response.setHeader("Set-Cookie", `${sessionCookieName}=; Path=${sessionCookiePath}; Max-Age=0; HttpOnly; SameSite=Strict`);
         return reply(response, 204);
       }
 
@@ -164,7 +170,12 @@ test("технический frontend и PWA в Chrome", { timeout: 90_000 }, as
       await expectHeading(page, titles[role]);
       assert.equal(new URL(page.url()).pathname, `/${role}`);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      assert.ok((await context.cookies(origin)).some(({ httpOnly }) => httpOnly));
+      const cookies = await context.cookies(`${origin}/api/v1/auth/me`);
+      const session = cookies.find(({ name }) => name === sessionCookieName);
+      assert.ok(session, "ожидается сессионная cookie на пути API");
+      assert.equal(session.path, sessionCookiePath);
+      assert.equal(session.httpOnly, true);
+      assert.ok(!(await context.cookies(origin)).some(({ name }) => name === sessionCookieName));
       assert.equal(await page.evaluate(() => document.cookie), "");
 
       await page.reload();
