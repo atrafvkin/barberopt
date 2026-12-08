@@ -34,6 +34,7 @@ class DikidiRun(Base):
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     sections: Mapped[dict[str, str]] = mapped_column(JSONB)
     counts: Mapped[dict[str, int]] = mapped_column(JSONB)
+    evidence: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class DikidiProfile(Timestamped, Base):
@@ -96,7 +97,8 @@ class DikidiVisit(Timestamped, Base):
             name="fk_dikidi_visit_employee_branch",
         ),
         CheckConstraint(
-            "status IN ('planned', 'completed', 'no_show', 'cancelled', 'unknown')",
+            "status IN ('planned', 'confirmed', 'arrived', 'completed', "
+            "'no_show', 'cancelled', 'removed', 'unknown')",
             name="ck_dikidi_visit_status",
         ),
         CheckConstraint(
@@ -121,6 +123,7 @@ class DikidiVisit(Timestamped, Base):
     ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(10))
     services: Mapped[list[dict]] = mapped_column(JSONB)
+    evidence: Mapped[dict | None] = mapped_column(JSONB)
     amount_minor: Mapped[int | None] = mapped_column(BigInteger)
     discount_minor: Mapped[int | None] = mapped_column(BigInteger)
     channel: Mapped[str] = mapped_column(String(10))

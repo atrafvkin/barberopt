@@ -2,7 +2,9 @@
 
 import io
 import re
-from collections.abc import Iterator, Sequence
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import PurePath
@@ -85,7 +87,12 @@ def _xlsx_sheets(payload: bytes) -> Iterator[tuple[str, int, int, Iterator[tuple
 
 
 def _xls_sheets(payload: bytes) -> Iterator[tuple[str, int, int, Iterator[tuple]]]:
-    kwargs = {"file_contents": payload, "on_demand": True, "logfile": io.StringIO()}
+    kwargs = {
+        "file_contents": payload,
+        "on_demand": True,
+        "ragged_rows": True,
+        "logfile": io.StringIO(),
+    }
     try:
         book = xlrd.open_workbook(**kwargs)
     except CompDocError as error:
@@ -97,7 +104,8 @@ def _xls_sheets(payload: bytes) -> Iterator[tuple[str, int, int, Iterator[tuple]
     try:
         if not 1 <= book.nsheets <= MAX_SHEETS:
             raise ExcelImportError("workbook_limits")
-        for sheet in book.sheets():
+        for number in range(book.nsheets):
+            sheet = book.sheet_by_index(number)
             _bounds(sheet.nrows, sheet.ncols)
             yield (
                 sheet.name,
@@ -113,6 +121,7 @@ def _xls_sheets(payload: bytes) -> Iterator[tuple[str, int, int, Iterator[tuple]
                     for index in range(sheet.nrows)
                 ),
             )
+            book.unload_sheet(number)
     finally:
         book.release_resources()
 
@@ -198,7 +207,9 @@ def _entry(
     )
 
 
-def _sheet_records(rows: Iterator[Sequence], day: date) -> Iterator[VisitObservation]:
+def _sheet_records(
+    rows: Iterator[Sequence], day: date, employee_bindings: Mapping[str, str]
+) -> Iterator[VisitObservation]:
     header = next(rows, ())
     if len(header) < 2 or header[0] not in (None, "") or not any(header[1:]):
         raise ExcelImportError("invalid_calendar_layout")
@@ -213,6 +224,15 @@ def _sheet_records(rows: Iterator[Sequence], day: date) -> Iterator[VisitObserva
     ):
         raise ExcelImportError("invalid_calendar_layout")
 
+    known_columns = {}
+    if employee_bindings:
+        labels = {column: str(header[column]).strip().casefold() for column in active}
+        occurrences = Counter(labels.values())
+        known_columns = {
+            column: employee_bindings[label]
+            for column, label in labels.items()
+            if occurrences[label] == 1 and label in employee_bindings
+        }
     previous: datetime | None = None
     for row_index, row in enumerate(rows, 2):
         clock = _clock(row[0])
@@ -236,7 +256,9 @@ def _sheet_records(rows: Iterator[Sequence], day: date) -> Iterator[VisitObserva
                 column_index=column_index,
             )
             if proposal is not None:
-                yield proposal
+                yield replace(
+                    proposal, employee_external_id=known_columns.get(column_index)
+                )
 
 
 def parse_excel(
@@ -246,12 +268,24 @@ def parse_excel(
     project_id: str,
     start_date: date,
     end_date: date,
+    employee_bindings: Mapping[str, str] | None = None,
 ) -> Observation:
     """Return review-only calendar entries without inferring identity or visit status."""
     if type(payload) is not bytes or not 0 < len(payload) <= MAX_UPLOAD_BYTES:
         raise ExcelImportError("upload_size")
+    checked_bindings = {}
     try:
         period(start_date, end_date)
+        for label, linked_id in (employee_bindings or {}).items():
+            key = text(label).casefold()
+            external_id = identifier(linked_id)
+            if (
+                external_id is None
+                or key in checked_bindings
+                or len(checked_bindings) >= MAX_COLUMNS
+            ):
+                raise InvalidObservation("invalid_employee_binding")
+            checked_bindings[key] = external_id
         if identifier(project_id) is None:
             raise InvalidObservation("invalid_source")
     except InvalidObservation as error:
@@ -276,7 +310,7 @@ def parse_excel(
             count += rows * columns
             if count > MAX_WORKBOOK_CELLS:
                 raise ExcelImportError("workbook_limits")
-            for proposal in _sheet_records(source_rows, day):
+            for proposal in _sheet_records(source_rows, day, checked_bindings):
                 if start_date <= day <= end_date:
                     candidates.append(proposal)
     except ExcelImportError:
@@ -286,7 +320,11 @@ def parse_excel(
         raise ExcelImportError("invalid_workbook") from None
     finally:
         sheets.close()
-    if not any(start_date <= day <= end_date for day in days):
+    required = {
+        date.fromordinal(number)
+        for number in range(start_date.toordinal(), end_date.toordinal() + 1)
+    }
+    if not required <= days:
         raise ExcelImportError("period_not_covered")
     return Observation(
         project_id=project_id,

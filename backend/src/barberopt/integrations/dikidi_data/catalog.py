@@ -32,10 +32,16 @@ def guessed_category(name: str) -> ServiceCategory:
     value = name.casefold().replace("ё", "е")
     haircut = "стрижк" in value and "стрижка бороды" not in value
     beard = "бород" in value or "усо" in value
-    if "комплекс" in value or (haircut and beard):
+    head = "голов" in value or "волос" in value
+    camouflage = "камуфляж" in value
+    if (
+        "комплекс" in value
+        or (haircut and beard)
+        or (camouflage and ("+" in value or (head and beard)))
+    ):
         return "combo"
-    if "камуфляж" in value:
-        if "голов" in value or "волос" in value:
+    if camouflage:
+        if head:
             return "head_camouflage"
         if beard:
             return "beard_camouflage"
@@ -85,3 +91,39 @@ def store_rule(
             index_elements=["source_id", "key"], set_={"category": category}
         )
     )
+
+
+def catalog_categories(
+    session: Session, source_id: UUID, organization_id: UUID
+) -> dict[str, str]:
+    from barberopt.integrations.models import ExternalIdentity, ServiceReference
+
+    return dict(
+        session.execute(
+            select(ExternalIdentity.external_id, ServiceReference.category)
+            .join(ServiceReference, ExternalIdentity.internal_id == ServiceReference.id)
+            .where(
+                ExternalIdentity.source_id == source_id,
+                ExternalIdentity.kind == "service",
+                ServiceReference.organization_id == organization_id,
+            )
+        ).all()
+    )
+
+
+def classify_service(
+    name: str,
+    external_id: str | None,
+    rules: dict[str, str],
+    catalog: dict[str, str],
+) -> tuple[str | None, str]:
+    if external_id and (configured := rules.get("id:" + external_id)) is not None:
+        return configured, "configured_id"
+    if external_id and (known := catalog.get(external_id)) in CATEGORIES - {"other"}:
+        return known, "catalog_id"
+    if (configured := rules.get(category_key(name))) is not None:
+        return configured, "configured_label"
+    estimate = guessed_category(name)
+    if external_id is None and estimate != "other":
+        return estimate, "recognized_label"
+    return None, "unmapped"

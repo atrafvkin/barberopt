@@ -109,9 +109,12 @@ def observed(*, project="project-1", employee="worker-a"):
                     hour(10),
                     hour(11),
                     status="completed",
+                    status_observed=True,
+                    services_fulfilled=True,
+                    services_complete=True,
                     services=(
-                        ServiceLine("Стрижка Барбер", "service-1"),
-                        ServiceLine("Камуфляж головы", "service-2"),
+                        ServiceLine("Стрижка Барбер", "service-1", quantity=1),
+                        ServiceLine("Камуфляж головы", "service-2", quantity=1),
                     ),
                     amount_minor=140_000,
                 ),
@@ -330,7 +333,16 @@ def test_reconciliation_holds_idless_rows_and_versions_late_changes(
             DAY,
             DAY,
             visits=Section(
-                "complete", (replace(row, status="cancelled", services=()),)
+                "complete",
+                (
+                    replace(
+                        row,
+                        status="cancelled",
+                        services=(),
+                        services_complete=None,
+                        services_fulfilled=None,
+                    ),
+                ),
             ),
         )
         apply(db, scope, cancelled)
