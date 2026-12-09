@@ -15,6 +15,18 @@ from barberopt.integrations.models import (
     ImportRun,
     ServiceReference,
 )
+from barberopt.inventory.models import (
+    InventoryAdminGrant,
+    InventoryBalance,
+    InventoryBranchSettings,
+    InventoryCategory,
+    InventoryChairPreference,
+    InventoryLocation,
+    InventoryMovement,
+    InventoryOperation,
+    InventoryProduct,
+    InventoryStockPolicy,
+)
 from barberopt.organizations.models import Branch, Organization
 from barberopt.scheduling.models import WorkShift
 from barberopt.staff.models import Employee, EmployeeBranch
@@ -39,6 +51,16 @@ __all__ = [
     "ExternalIdentity",
     "ExternalSource",
     "ImportRun",
+    "InventoryAdminGrant",
+    "InventoryBalance",
+    "InventoryBranchSettings",
+    "InventoryCategory",
+    "InventoryChairPreference",
+    "InventoryLocation",
+    "InventoryMovement",
+    "InventoryOperation",
+    "InventoryProduct",
+    "InventoryStockPolicy",
     "Organization",
     "ServiceReference",
     "WorkShift",
