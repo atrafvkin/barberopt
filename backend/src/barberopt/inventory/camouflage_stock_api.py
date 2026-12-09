@@ -13,6 +13,7 @@ from barberopt.errors import APIError
 from barberopt.inventory.access import lock_inventory, require_branch
 from barberopt.inventory.camouflage_stock import (
     change_camouflage_package,
+    get_camouflage_package,
     post_camouflage_opening,
     preview_camouflage_opening,
     read_camouflage_stock,
@@ -252,6 +253,17 @@ def legacy(
 ) -> CamouflageOperationView:
     return _commit_stock_operation(
         session, reconcile_camouflage_legacy(session, account, request)
+    )
+
+
+@router.get(
+    "/packages/{package_id}", summary="состояние открытой или закрытой упаковки"
+)
+def package(
+    package_id: UUID, account: CurrentAccount, session: DatabaseSession
+) -> CamouflagePackageView:
+    return CamouflagePackageView.model_validate(
+        get_camouflage_package(session, account, package_id)
     )
 
 

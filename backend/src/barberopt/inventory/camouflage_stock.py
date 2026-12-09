@@ -372,8 +372,7 @@ class VolumeWriter:
         package.reported_empty_at = (
             self.operation.occurred_at if action == "reported_empty" else None
         )
-        if not after:
-            package.closed_at = self.operation.occurred_at
+        package.closed_at = self.operation.occurred_at if not after else None
 
     def flush(self) -> None:
         self.session.flush()
@@ -467,7 +466,11 @@ def _record_volume(
 
 
 def _opening_state(
-    session: Session, account: Account, request: OpenCamouflage
+    session: Session,
+    account: Account,
+    request: OpenCamouflage,
+    *,
+    expected: str | None = None,
 ) -> tuple[
     StockState,
     list[Intent],
@@ -481,9 +484,6 @@ def _opening_state(
         product_id=request.product_id,
         action="issue",
     )
-    shortage = _shortage(MaterialPlan(stock, 0, request.quantity))
-    if shortage is not None:
-        _raise_shortages((shortage,))
     intents = _open_intents(stock, request.quantity)
     balances = _balances(session, account.organization_id, intents)
     last, window = _recent_context(session, account.organization_id, intents)
@@ -496,6 +496,11 @@ def _opening_state(
         (last.operation_id, last.position) if last is not None else None,
         window,
     )
+    if expected is not None:
+        _require_matching_preview(expected, fingerprint)
+    shortage = _shortage(MaterialPlan(stock, 0, request.quantity))
+    if shortage is not None:
+        _raise_shortages((shortage,))
     result = CamouflageOpeningPreview(
         preview_token=fingerprint,
         capacity_ml=stock.product.container_capacity_ml,
@@ -523,8 +528,9 @@ def post_camouflage_opening(
     existing = _replay(session, account, command.key, request_digest)
     if existing is not None:
         return existing
-    stock, intents, balances, preview = _opening_state(session, account, request)
-    _require_matching_preview(command.preview_token, preview.preview_token)
+    stock, intents, balances, preview = _opening_state(
+        session, account, request, expected=command.preview_token
+    )
     if preview.recent_restock is not None and not command.acknowledge_recent:
         raise APIError(
             409,
@@ -617,6 +623,21 @@ def reconcile_camouflage_legacy(
     return operation
 
 
+def get_camouflage_package(
+    session: Session, account: Account, package_id: UUID
+) -> CamouflagePackage:
+    package = session.scalar(
+        select(CamouflagePackage).where(
+            CamouflagePackage.organization_id == account.organization_id,
+            CamouflagePackage.id == package_id,
+        )
+    )
+    if package is None:
+        raise APIError(404, "camouflage_package_unavailable", "упаковка недоступна")
+    require_branch(session, account, package.branch_id)
+    return package
+
+
 def change_camouflage_package(
     session: Session,
     account: Account,
@@ -631,15 +652,7 @@ def change_camouflage_package(
         raise APIError(403, "inventory_forbidden", "недостаточно складских полномочий")
 
     lock_inventory(session, account.organization_id)
-    package = session.scalar(
-        select(CamouflagePackage).where(
-            CamouflagePackage.organization_id == account.organization_id,
-            CamouflagePackage.id == package_id,
-        )
-    )
-    if package is None:
-        raise APIError(404, "camouflage_package_unavailable", "упаковка недоступна")
-    require_branch(session, account, package.branch_id)
+    package = get_camouflage_package(session, account, package_id)
     kind = "camouflage_correct" if correcting else "camouflage_report"
     request_digest = _digest(
         kind, package_id, request.model_dump(mode="json", exclude={"key"})
@@ -649,8 +662,8 @@ def change_camouflage_package(
         return existing
     if package.version != request.expected_version:
         raise APIError(409, "inventory_stale_preview", "обновите состояние упаковки")
-    if package.closed_at is not None or (
-        not correcting and package.reported_empty_at is not None
+    if not correcting and (
+        package.closed_at is not None or package.reported_empty_at is not None
     ):
         raise APIError(
             409, "camouflage_package_unavailable", "упаковка уже закрыта или отмечена"
@@ -677,7 +690,23 @@ def change_camouflage_package(
             "camouflage_capacity_exceeded",
             "остаток превышает вместимость упаковки",
         )
-    intents = [Intent(stock.common, stock.product, "consume", -1)] if after == 0 else []
+    intents = []
+    if package.closed_at is not None:
+        if not after:
+            raise APIError(
+                409, "camouflage_package_unavailable", "упаковка уже закрыта"
+            )
+        intents.append(
+            Intent(
+                stock.common,
+                stock.product,
+                "count",
+                stock.open_packages + 1,
+                expected_version=stock.work_version,
+            )
+        )
+    elif not after:
+        intents.append(Intent(stock.common, stock.product, "consume", -1))
     operation = _record_volume(
         session,
         account,

@@ -74,7 +74,9 @@ class ReportCamouflageEmpty(CamouflageInput):
 
 
 class CorrectCamouflageVolume(ReportCamouflageEmpty):
-    actual_remaining_ml: MeasuredMl
+    actual_remaining_ml: MeasuredMl = Field(
+        description="измеренный объём, положительное значение восстанавливает найденную закрытую упаковку"
+    )
 
 
 class CamouflageShortage(BaseModel):
@@ -97,6 +99,8 @@ class CamouflagePackageView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    branch_id: UUID
+    location_id: UUID
     product_id: UUID
     capacity_ml: int
     remaining_ml: int
