@@ -2,9 +2,9 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from barberopt.inventory.models import MAX_QUANTITY
+from barberopt.inventory.models import MAX_QUANTITY, normalize_label
 
 # Amounts are bounded by the PostgreSQL ledger schema. Pydantic strict validation rejects booleans,
 # strings and integral-looking floating-point values in the API.
@@ -22,6 +22,11 @@ class ReceiptLine(InputModel):
     quantity: Quantity
     unit: Annotated[str, Field(min_length=1, max_length=40)]
     comment: Comment | None = None
+
+    @field_validator("unit", mode="before")
+    @classmethod
+    def normalize_unit(cls, value: object) -> object:
+        return normalize_label(value) if isinstance(value, str) else value
 
 
 class Receipt(InputModel):
@@ -180,3 +185,12 @@ class OperationView(BaseModel):
     reason: str | None
     comment: str | None
     movements: list[MovementView]
+
+
+class InventoryErrorDetail(BaseModel):
+    code: str
+    message: str
+
+
+class InventoryError(BaseModel):
+    error: InventoryErrorDetail

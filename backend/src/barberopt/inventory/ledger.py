@@ -24,6 +24,7 @@ from barberopt.inventory.models import (
     InventoryMovement,
     InventoryOperation,
     InventoryProduct,
+    normalize_label,
 )
 from barberopt.inventory.operations_schemas import (
     CountLine,
@@ -182,12 +183,12 @@ def _read_scope(session: Session, account: Account, operation: OperationInput) -
 
 
 def _receipt_factor(product: InventoryProduct, unit: str) -> int:
-    if unit.casefold() == product.stock_unit.casefold():
+    if unit == normalize_label(product.stock_unit):
         return 1
     if (
         product.purchase_unit is not None
         and product.purchase_factor is not None
-        and unit.casefold() == product.purchase_unit.casefold()
+        and unit == normalize_label(product.purchase_unit)
     ):
         return product.purchase_factor
     raise APIError(
@@ -281,7 +282,9 @@ def _plan(
         case Sale():
             if account.role != Role.MASTER or account.employee_id is None:
                 raise APIError(
-                    403, "forbidden", "продажу регистрирует мастер от своего имени"
+                    403,
+                    "inventory_forbidden",
+                    "продажу регистрирует мастер от своего имени",
                 )
             place = scope.warehouse(operation.branch_id)
             product = scope.product(operation.product_id, "sale")
@@ -619,18 +622,11 @@ def _record(
 
 
 def operation_view(
-    session: Session,
     operation: InventoryOperation,
+    movements: Sequence[InventoryMovement],
     *,
-    branches: frozenset[UUID] | None = None,
+    complete: bool = True,
 ) -> OperationView:
-    query = select(InventoryMovement).where(
-        InventoryMovement.organization_id == operation.organization_id,
-        InventoryMovement.operation_id == operation.id,
-    )
-    if branches is not None:
-        query = query.where(InventoryMovement.branch_id.in_(branches))
-    rows = session.scalars(query.order_by(InventoryMovement.position))
     return OperationView(
         id=operation.id,
         kind=operation.kind,
@@ -639,10 +635,24 @@ def operation_view(
         seller_employee_id=operation.seller_employee_id,
         seller_branch_id=operation.seller_branch_id,
         occurred_at=operation.occurred_at,
-        reason=operation.reason,
-        comment=operation.comment,
-        movements=[movement_view(row) for row in rows],
+        reason=operation.reason if complete else None,
+        comment=operation.comment if complete else None,
+        movements=[movement_view(row) for row in movements],
     )
+
+
+def posted_operation_view(
+    session: Session, operation: InventoryOperation
+) -> OperationView:
+    rows = session.scalars(
+        select(InventoryMovement)
+        .where(
+            InventoryMovement.organization_id == operation.organization_id,
+            InventoryMovement.operation_id == operation.id,
+        )
+        .order_by(InventoryMovement.position)
+    ).all()
+    return operation_view(operation, rows)
 
 
 def post_operation(

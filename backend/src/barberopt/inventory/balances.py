@@ -490,15 +490,39 @@ def journal(
         query = query.where(InventoryOperation.occurred_at >= since)
     if until is not None:
         query = query.where(InventoryOperation.occurred_at < until)
-    return [
-        operation_view(session, operation, branches=visible)
-        for operation in session.scalars(
-            query.order_by(
-                InventoryOperation.occurred_at.desc(), InventoryOperation.id.desc()
-            )
-            .offset(offset)
-            .limit(limit)
+    operations = session.scalars(
+        query.order_by(
+            InventoryOperation.occurred_at.desc(), InventoryOperation.id.desc()
         )
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    if not operations:
+        return []
+    selected = [operation.id for operation in operations]
+    movements = select(InventoryMovement).where(
+        InventoryMovement.organization_id == account.organization_id,
+        InventoryMovement.operation_id.in_(selected),
+    )
+    visible_lines = defaultdict(list)
+    for row in session.scalars(
+        movements.where(InventoryMovement.branch_id.in_(visible)).order_by(
+            InventoryMovement.operation_id, InventoryMovement.position
+        )
+    ):
+        visible_lines[row.operation_id].append(row)
+    partial = set(
+        session.scalars(
+            movements.with_only_columns(InventoryMovement.operation_id)
+            .where(InventoryMovement.branch_id.not_in(visible))
+            .distinct()
+        )
+    )
+    return [
+        operation_view(
+            operation, visible_lines[operation.id], complete=operation.id not in partial
+        )
+        for operation in operations
     ]
 
 

@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import func, select
 
 from barberopt.auth.models import Account, AccountBranch, Role
+from barberopt.auth.security import password_hasher
 from barberopt.bootstrap import DEMO_ACCOUNTS, bootstrap_demo
 from barberopt.config import Settings
 from barberopt.errors import APIError
@@ -35,6 +36,7 @@ from barberopt.inventory.models import (
 from barberopt.inventory.operations_schemas import OperationInput, PostOperation
 from barberopt.main import create_app
 from barberopt.organizations.models import Branch, Organization
+from barberopt.staff.models import Employee, EmployeeBranch
 
 API = "/api/v1/inventory"
 HEADERS = {"X-Barberopt-Request": "1"}
@@ -165,10 +167,10 @@ def client(postgres_url):
         yield test
 
 
-def login(client, seed, role):
+def login(client, seed, role, *, email=None):
     response = client.post(
         "/api/v1/auth/login",
-        json={"email": DEMO_ACCOUNTS[role], "password": seed.password},
+        json={"email": email or DEMO_ACCOUNTS[role], "password": seed.password},
         headers=HEADERS,
     )
     assert response.status_code == 200
@@ -325,6 +327,9 @@ def test_replacement_is_atomic_and_versions_change_with_zero_net_effect(
     assert relevant["movement"]["operation_id"] == completed.json()["id"]
     assert relevant["movement"]["operation_kind"] == "replace"
     assert relevant["movement"]["actor_employee_id"] == str(scenario.employee)
+    assert relevant["movement"]["actor_employee_name"] == "Демо Мастер"
+    assert relevant["closed_quantity"] == 2
+    assert relevant["in_use"]["known_quantity"] == 1
     login(client, scenario, Role.OWNER)
     rejected(post(client, stale_count, first_count), 409, "inventory_stale_preview")
     # Moving between work places is permitted to the owner.
@@ -354,17 +359,29 @@ def test_attempt_to_replace_without_warehouse_stock_preserves_work_stock(
     client, scenario
 ):
     login(client, scenario, Role.OWNER)
-    submit(client, receipt(scenario.first, (scenario.sale, 1, "туба")))
+    submit(client, receipt(scenario.first, (scenario.sale, 2, "туба")))
     login(client, scenario, Role.MASTER)
     submit(client, location_operation("issue", scenario, scenario.common))
     operation = location_operation("replace", scenario, scenario.common)
+    prepared = preview(client, operation)
+    submit(
+        client,
+        {
+            "kind": "sale",
+            "branch_id": str(scenario.first),
+            "product_id": str(scenario.sale),
+            "quantity": 1,
+        },
+    )
+    rejected(post(client, operation, prepared), 409, "inventory_stale_preview")
     response = client.post(API + "/operations/preview", json=operation, headers=HEADERS)
     rejected(response, 409, "inventory_insufficient_stock")
     assert balance(client, scenario.common, scenario.sale)["quantity"] == 1
     assert balance(client, scenario.closed, scenario.sale)["quantity"] == 0
-    assert [event["kind"] for event in client.get(API + "/operations").json()] == [
-        "issue"
-    ]
+    assert {event["kind"] for event in client.get(API + "/operations").json()} == {
+        "sale",
+        "issue",
+    }
 
 
 def test_transfer_requires_scope_for_both_branches(client, scenario, session_factory):
@@ -587,6 +604,27 @@ def test_recent_restock_and_replenishment_distinguish_unknown_from_zero(
                 ),
             ]
         )
+        worker = Employee(
+            organization_id=scenario.organization, name="Второй синтетический мастер"
+        )
+        session.add(worker)
+        session.flush()
+        session.add_all(
+            [
+                EmployeeBranch(
+                    organization_id=scenario.organization,
+                    branch_id=scenario.first,
+                    employee_id=worker.id,
+                ),
+                Account(
+                    organization_id=scenario.organization,
+                    employee_id=worker.id,
+                    email="another-inventory-master@barberopt.test",
+                    role=Role.MASTER,
+                    password_hash=password_hasher.hash(scenario.password),
+                ),
+            ]
+        )
         owner = session.get(Account, scenario.owner)
         post_opening(
             session,
@@ -624,12 +662,23 @@ def test_recent_restock_and_replenishment_distinguish_unknown_from_zero(
     login(client, scenario, Role.MASTER)
     issue = location_operation("issue", scenario, scenario.common)
     first = submit(client, issue)
+    login(
+        client, scenario, Role.MASTER, email="another-inventory-master@barberopt.test"
+    )
     second_preview = preview(client, issue)
     assert second_preview["recent_restock"]["movement"]["operation_id"] == first["id"]
     rejected(post(client, issue, second_preview), 409, "inventory_recent_restock")
     completed = post(client, issue, second_preview, acknowledge=True)
     assert completed.status_code == 200
+    assert completed.json()["actor_employee_id"] != str(scenario.employee)
     assert balance(client, scenario.common, scenario.sale)["quantity"] == 2
+    finished = submit(client, location_operation("finish", scenario, scenario.common))
+    last = client.get(
+        API + "/last-movement",
+        params={"product_id": scenario.sale, "location_id": scenario.common},
+    ).json()
+    assert last["movement"]["operation_id"] == finished["id"]
+    assert last["last_restock"]["operation_id"] == completed.json()["id"]
     rows = client.get(
         API + "/replenishment", params={"branch_id": scenario.first}
     ).json()
@@ -703,3 +752,73 @@ def test_concurrent_issue_never_debits_twice(session_factory, scenario, same_key
             ).quantity
             == 1
         )
+
+
+def test_journal_filters_counterparty_lines_and_note_at_a_scope_boundary(
+    client, scenario
+):
+    login(client, scenario, Role.OWNER)
+    submit(client, receipt(scenario.first, (scenario.sale, 1, "туба")))
+    transfer = submit(
+        client,
+        {
+            "kind": "transfer",
+            "source_branch_id": str(scenario.first),
+            "destination_branch_id": str(scenario.second),
+            "product_id": str(scenario.sale),
+            "quantity": 1,
+            "comment": "заметка о двух демонстрационных филиалах",
+        },
+    )
+    login(client, scenario, Role.ADMIN)
+    (visible,) = client.get(API + "/operations", params={"kind": "transfer"}).json()
+    assert visible["id"] == transfer["id"]
+    assert visible["comment"] is None
+    assert {line["branch_id"] for line in visible["movements"]} == {str(scenario.first)}
+    rejected(
+        client.get(API + "/balances", params={"branch_id": scenario.second}),
+        403,
+        "branch_unavailable",
+    )
+
+
+def test_operation_validation_archived_items_and_openapi(
+    client, scenario, session_factory
+):
+    login(client, scenario, Role.OWNER)
+    for quantity in (0, -1, 1.0, 0.5, True, "1"):
+        data = receipt(scenario.first, (scenario.sale, quantity, "туба"))
+        rejected(
+            client.post(API + "/operations/preview", json=data, headers=HEADERS),
+            422,
+            "invalid_request",
+        )
+    initial = submit(client, count((scenario.closed, scenario.sale, 0)))
+    with session_factory.begin() as session:
+        lock_inventory(session, scenario.organization)
+        session.get(InventoryProduct, scenario.sale).archived_at = datetime.now(UTC)
+    operation = receipt(scenario.first, (scenario.sale, 1, "туба"))
+    rejected(
+        client.post(API + "/operations/preview", json=operation, headers=HEADERS),
+        409,
+        "inventory_product_archived",
+    )
+    history = client.get(
+        API + "/operations", params={"product_id": scenario.sale}
+    ).json()
+    assert [entry["id"] for entry in history] == [initial["id"]]
+    login(client, scenario, Role.ADMIN)
+    operation = receipt(scenario.first, (scenario.work, 1, "пачка"))
+    rejected(
+        client.post(API + "/operations/preview", json=operation, headers=HEADERS),
+        403,
+        "inventory_forbidden",
+    )
+    definition = client.app.openapi()["paths"][API + "/operations/preview"]["post"]
+    assert definition["responses"]["422"]["content"]["application/json"]["schema"][
+        "$ref"
+    ].endswith("/InventoryError")
+    assert any(
+        parameter["name"] == "X-Barberopt-Request"
+        for parameter in definition["parameters"]
+    )

@@ -21,8 +21,13 @@ from barberopt.inventory.balances import (
     replenishment,
     summarize_balances,
 )
-from barberopt.inventory.ledger import operation_view, post_operation, preview_operation
+from barberopt.inventory.ledger import (
+    post_operation,
+    posted_operation_view,
+    preview_operation,
+)
 from barberopt.inventory.operations_schemas import (
+    InventoryError,
     OperationInput,
     OperationKind,
     OperationPreview,
@@ -30,24 +35,58 @@ from barberopt.inventory.operations_schemas import (
     PostOperation,
 )
 
-router = APIRouter(prefix="/inventory", tags=["склад"])
+router = APIRouter(
+    prefix="/inventory",
+    tags=["склад"],
+    responses={
+        401: {"model": InventoryError, "description": "требуется вход"},
+        403: {"model": InventoryError, "description": "филиал или операция недоступны"},
+        404: {"model": InventoryError, "description": "товар или место не найдены"},
+        409: {
+            "model": InventoryError,
+            "description": "операция конфликтует с состоянием склада",
+        },
+        422: {"model": InventoryError, "description": "проверьте параметры операции"},
+        503: {"model": InventoryError, "description": "склад временно недоступен"},
+    },
+)
+mutation_header = {
+    "parameters": [
+        {
+            "name": "X-Barberopt-Request",
+            "in": "header",
+            "required": True,
+            "schema": {"type": "string", "enum": ["1"]},
+        },
+    ],
+}
 Offset = Annotated[int, Query(ge=0)]
 Limit = Annotated[int, Query(ge=1, le=200)]
 
 
-@router.post("/operations/preview", summary="предпросмотр движений")
+@router.post(
+    "/operations/preview",
+    summary="предпросмотр движений",
+    description="возвращает актуальные количества, пересчёт упаковок и токен предпросмотра",
+    openapi_extra=mutation_header,
+)
 def preview(
     operation: OperationInput, account: CurrentAccount, session: DatabaseSession
 ) -> OperationPreview:
     return preview_operation(session, account, operation)
 
 
-@router.post("/operations", summary="проведение движения после предпросмотра")
+@router.post(
+    "/operations",
+    summary="проведение движения после предпросмотра",
+    description="повтор успешного запроса с тем же ключом и операцией возвращает проведённый документ",
+    openapi_extra=mutation_header,
+)
 def post(
     command: PostOperation, account: CurrentAccount, session: DatabaseSession
 ) -> OperationView:
     posted = post_operation(session, account, command)
-    view = operation_view(session, posted)
+    view = posted_operation_view(session, posted)
     session.commit()
     return view
 
