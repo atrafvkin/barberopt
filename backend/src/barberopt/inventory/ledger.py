@@ -67,6 +67,7 @@ class Intent:
     amount: int
     receipt: ReceiptLine | None = None
     factor: int | None = None
+    expected_version: int | None = None
 
     @property
     def key(self) -> BalanceKey:
@@ -201,12 +202,19 @@ def _counts(
     for line in lines:
         place = scope.place(line.location_id)
         product = scope.product(line.product_id)
-        quantity = (
-            line.quantity if isinstance(line, OpeningAmount) else line.actual_quantity
-        )
+        if isinstance(line, OpeningAmount):
+            quantity, expected_version = line.quantity, None
+        else:
+            quantity, expected_version = line.actual_quantity, line.expected_version
         if type(quantity) is not int or not 0 <= quantity <= MAX_QUANTITY:
             raise APIError(422, "inventory_invalid_quantity", "проверьте количество")
-        intent = Intent(place, product, "opening" if opening else "count", quantity)
+        intent = Intent(
+            place,
+            product,
+            "opening" if opening else "count",
+            quantity,
+            expected_version=expected_version,
+        )
         if intent.key in seen:
             raise APIError(422, "inventory_duplicate_line", "товар и место повторяются")
         seen.add(intent.key)
@@ -322,6 +330,15 @@ def _simulate(
     changes: list[MovementView] = []
     quantities = {key: balance.quantity for key, balance in balances.items()}
     for position, intent in enumerate(intents, start=1):
+        if intent.part == "count":
+            balance = balances.get(intent.key)
+            current_version = balance.version if balance is not None else None
+            if intent.expected_version != current_version:
+                raise APIError(
+                    409,
+                    "inventory_stale_preview",
+                    "остаток изменился после начала инвентаризации, повторите подсчёт",
+                )
         previous = quantities.get(intent.key)
         recorded = 0 if previous is None else previous
         if intent.part == "opening" and previous is not None:

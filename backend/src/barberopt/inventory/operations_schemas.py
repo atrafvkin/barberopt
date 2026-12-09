@@ -87,6 +87,9 @@ class CountLine(InputModel):
     location_id: UUID
     product_id: UUID
     actual_quantity: CountedQuantity
+    expected_version: Annotated[int, Field(strict=True, gt=0)] | None = Field(
+        description="версия из /balances на начало подсчёта, null для неизвестного остатка",
+    )
 
 
 class Stocktake(InputModel):

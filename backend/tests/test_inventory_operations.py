@@ -202,7 +202,7 @@ def location_operation(kind, seed, location, *, quantity=1, product=None):
     }
 
 
-def count(*lines):
+def count(client, *lines):
     return {
         "kind": "count",
         "reason": "синтетическая физическая проверка",
@@ -211,6 +211,7 @@ def count(*lines):
                 "location_id": str(location),
                 "product_id": str(product),
                 "actual_quantity": actual,
+                "expected_version": balance(client, location, product)["version"],
             }
             for location, product, actual in lines
         ],
@@ -358,7 +359,7 @@ def test_replacement_is_atomic_and_versions_change_with_zero_net_effect(
     first = submit(client, location_operation("issue", scenario, scenario.chair))
     assert first["actor_employee_id"] == str(scenario.employee)
     login(client, scenario, Role.OWNER)
-    stale_count = count((scenario.chair, scenario.sale, 1))
+    stale_count = count(client, (scenario.chair, scenario.sale, 1))
     first_count = preview(client, stale_count)
     login(client, scenario, Role.MASTER)
     replace = location_operation("replace", scenario, scenario.chair)
@@ -567,11 +568,91 @@ def test_sales_have_server_actor_and_replay_before_staleness(client, scenario):
     )
 
 
+def test_count_rejects_movement_before_its_first_preview(client, scenario):
+    login(client, scenario, Role.OWNER)
+    submit(client, receipt(scenario.first, (scenario.sale, 5, "туба")))
+    initial = balance(client, scenario.closed, scenario.sale)
+    assert initial["quantity"] == 5 and initial["version"] == 1
+    old_count = count(
+        client,
+        (scenario.common, scenario.sale, 0),
+        (scenario.closed, scenario.sale, initial["quantity"]),
+    )
+
+    login(client, scenario, Role.MASTER)
+    submit(
+        client,
+        {
+            "kind": "sale",
+            "branch_id": str(scenario.first),
+            "product_id": str(scenario.sale),
+            "quantity": 1,
+        },
+    )
+    login(client, scenario, Role.OWNER)
+    rejected(
+        client.post(API + "/operations/preview", json=old_count, headers=HEADERS),
+        409,
+        "inventory_stale_preview",
+    )
+    assert balance(client, scenario.closed, scenario.sale)["quantity"] == 4
+    untouched = balance(client, scenario.common, scenario.sale)
+    assert untouched["quantity"] is None and untouched["version"] is None
+    assert client.get(API + "/operations", params={"kind": "count"}).json() == []
+
+
+def test_count_expected_version_distinguishes_absence_from_confirmed_zero(
+    client, scenario
+):
+    login(client, scenario, Role.OWNER)
+    initial = count(client, (scenario.common, scenario.sale, 0))
+    (line,) = initial["lines"]
+    assert line["expected_version"] is None
+    absent = {name: value for name, value in line.items() if name != "expected_version"}
+    invalid_lines = [
+        absent,
+        *({**line, "expected_version": value} for value in (0, -1, 1.0, True, "1")),
+    ]
+    for invalid in invalid_lines:
+        rejected(
+            client.post(
+                API + "/operations/preview",
+                json={**initial, "lines": [invalid]},
+                headers=HEADERS,
+            ),
+            422,
+            "invalid_request",
+        )
+
+    opening_count = submit(client, initial)
+    assert opening_count["movements"][0]["quantity_before"] is None
+    zero = balance(client, scenario.common, scenario.sale)
+    assert zero["quantity"] == 0 and zero["version"] == 1
+    rejected(
+        client.post(API + "/operations/preview", json=initial, headers=HEADERS),
+        409,
+        "inventory_stale_preview",
+    )
+
+    current = count(client, (scenario.common, scenario.sale, 0))
+    prepared = preview(client, current)
+    assert prepared["movements"][0]["difference"] == 0
+    key = "confirmed-zero-replay"
+    posted = post(client, current, prepared, key=key)
+    assert posted.status_code == 200
+    repeated = post(client, current, prepared, key=key)
+    assert repeated.status_code == 200
+    assert repeated.json()["id"] == posted.json()["id"]
+    latest = balance(client, scenario.common, scenario.sale)
+    assert latest["quantity"] == 0 and latest["version"] == 2
+
+
 def test_count_history_reconciliation_and_authorization(
     client, scenario, session_factory
 ):
     login(client, scenario, Role.OWNER)
     data = count(
+        client,
         (scenario.closed, scenario.sale, 6),
         (scenario.common, scenario.sale, 0),
         (scenario.chair, scenario.sale, 2),
@@ -581,6 +662,7 @@ def test_count_history_reconciliation_and_authorization(
     assert [line["difference"] for line in first["movements"]] == [None] * 3
     assert first["reason"] == data["reason"]
     next_count = count(
+        client,
         (scenario.closed, scenario.sale, 4),
         (scenario.common, scenario.sale, 0),
         (scenario.chair, scenario.sale, 3),
@@ -847,7 +929,7 @@ def test_operation_validation_archived_items_and_openapi(
             422,
             "invalid_request",
         )
-    initial = submit(client, count((scenario.closed, scenario.sale, 0)))
+    initial = submit(client, count(client, (scenario.closed, scenario.sale, 0)))
     with session_factory.begin() as session:
         lock_inventory(session, scenario.organization)
         session.get(InventoryProduct, scenario.sale).archived_at = datetime.now(UTC)
