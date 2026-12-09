@@ -43,6 +43,7 @@ from barberopt.inventory.camouflage_rules import (
 from barberopt.inventory.camouflage_stock_schemas import CamouflageSystem
 from barberopt.inventory.operations_api import Limit, Offset, mutation_header
 from barberopt.inventory.operations_schemas import InventoryError
+from barberopt.scheduling.workday_inventory import link_current_camouflage
 
 router = APIRouter(
     prefix="/inventory/camouflage",
@@ -161,6 +162,7 @@ def confirm(
     request: ProcedureConfirmation, account: CurrentAccount, session: DatabaseSession
 ) -> ProcedureView:
     view = confirm_procedure(session, account, request)
+    link_current_camouflage(session, account, view)
     session.commit()
     return view
 

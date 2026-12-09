@@ -33,6 +33,11 @@ from barberopt.inventory.operations_schemas import (
     OperationPreview,
     OperationView,
     PostOperation,
+    Sale,
+)
+from barberopt.scheduling.workday_inventory import (
+    link_current_sale,
+    prepare_native_sale,
 )
 
 router = APIRouter(
@@ -85,7 +90,11 @@ def preview(
 def post(
     command: PostOperation, account: CurrentAccount, session: DatabaseSession
 ) -> OperationView:
+    if isinstance(command.operation, Sale):
+        prepare_native_sale(session, account, command.key)
     posted = post_operation(session, account, command)
+    if isinstance(command.operation, Sale):
+        link_current_sale(session, account, posted)
     view = posted_operation_view(session, posted)
     session.commit()
     return view
