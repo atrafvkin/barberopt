@@ -178,10 +178,14 @@ DETAIL_JS = r"""(dialog, recordId) => {
     if (dialog.closest('[aria-busy="true"]')) return null;
     const markers = [...dialog.querySelectorAll('.sms-status[data-record-id]')].filter(visible);
     if (markers.length !== 1 || markers[0].getAttribute('data-record-id') !== recordId) return null;
-    const active = el => el.classList.contains("active") ||
-        el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-selected") === "true";
-    const statuses = [...dialog.querySelectorAll("button[data-client-status-id]")]
-        .filter(el => visible(el) && active(el)).map(el => el.innerText.trim());
+    const choices = [...dialog.querySelectorAll('button[data-client-status-id]')]
+        .filter(visible).map(el => {
+            const signals = [el.getAttribute('aria-pressed'), el.getAttribute('aria-selected')];
+            const selected = el.classList.contains('active') || signals.includes('true');
+            return {selected, conflicting: selected && signals.includes('false'), label: el.innerText.trim()};
+        });
+    const statuses = choices.some(choice => choice.conflicting) ? [] :
+        choices.filter(choice => choice.selected).map(choice => choice.label);
     const sections = [...dialog.querySelectorAll(".services")].filter(visible);
     const section = sections.length === 1 ? sections[0] : null;
     const rows = section ? [...section.querySelectorAll('.service-item')] : [];

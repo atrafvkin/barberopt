@@ -440,6 +440,35 @@ def test_journal_arrival_proves_neither_work_nor_payment(local_page):
 
 
 @pytest.mark.parametrize(
+    "arrival_attrs,no_show_attrs,expected",
+    [
+        ('class="active" aria-pressed="false"', "", "unknown"),
+        ('aria-selected="true" aria-pressed="false"', 'aria-pressed="true"', "unknown"),
+        ('class="active" aria-pressed="true"', 'aria-pressed="false"', "arrived"),
+        ('aria-pressed="false"', 'aria-pressed="true"', "no_show"),
+        ('aria-pressed="false"', "", "unknown"),
+        ('class="active"', 'aria-pressed="true"', "unknown"),
+    ],
+)
+def test_journal_rejects_conflicting_status_selection(
+    local_page, arrival_attrs, no_show_attrs, expected
+):
+    html = JOURNAL_HTML.replace(
+        '<button data-client-status-id="1">',
+        f'<button data-client-status-id="1" {arrival_attrs}>',
+    ).replace(
+        '<button data-client-status-id="2">',
+        f'<button data-client-status-id="2" {no_show_attrs}>',
+    )
+    local_page.set_content(html)
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000, max_visits=1)
+    (visit,) = result.rows
+    assert visit.status == expected
+    assert visit.status_observed is (expected != "unknown")
+    assert visit.services_fulfilled is None
+
+
+@pytest.mark.parametrize(
     "label, status",
     [
         ("Запланировано", "planned"),
