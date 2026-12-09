@@ -797,6 +797,116 @@ def test_dikidi_occurrences_are_separate_and_only_explicitly_confirmed(
         assert confirm(master, request, "0" * 64).json() == first.json()
 
 
+def test_dikidi_addition_requires_preserving_all_confirmed_slots(
+    app, scenario, session_factory
+):
+    connection, _, service_a, snapshot = _observe_visits(session_factory, scenario)
+    selected = next(
+        visit for visit in snapshot.visits.rows if visit.external_id == "single-visit"
+    )
+    line_a = selected.services[0]
+    new_service = ServiceObservation(
+        "service-ac-beard-added", "вторая синтетическая услуга"
+    )
+    line_b = ServiceLine(new_service.name, new_service.external_id)
+
+    def revise_visit(services, seconds):
+        updated = replace(
+            snapshot,
+            captured_at=snapshot.captured_at + timedelta(seconds=seconds),
+            services=replace(
+                snapshot.services, rows=(*snapshot.services.rows, new_service)
+            ),
+            visits=replace(
+                snapshot.visits,
+                rows=tuple(
+                    replace(visit, services=services)
+                    if visit.external_id == "single-visit"
+                    else visit
+                    for visit in snapshot.visits.rows
+                ),
+            ),
+        )
+        with session_factory.begin() as session:
+            applied = apply_observation(
+                session,
+                organization_id=scenario.organization_id,
+                branch_id=scenario.branch,
+                observation=updated,
+            )
+            assert applied.status in {"success", "partial"}
+
+    with TestClient(app) as master, TestClient(app) as owner:
+        login(master, scenario)
+        login(owner, scenario, Role.OWNER)
+        mapping = {
+            "connection_id": str(connection),
+            "external_service_id": service_a,
+            "system": "american_crew",
+            "procedure_kind": "beard",
+        }
+        assert owner.put(API + "/dikidi-mappings", json=mapping).status_code == 200
+        link = {
+            "connection_id": str(connection),
+            "external_service_id": service_a,
+            "external_visit_id": "single-visit",
+            "service_ordinal": 1,
+        }
+        original = {
+            **draft(scenario, opening={"dye_packages": 1, "developer_packages": 1}),
+            "dikidi": link,
+        }
+        first = confirm(master, original, preview(master, original)["preview_token"])
+        assert first.status_code == 200 and first.json()["status"] == "posted"
+        assert records(session_factory) == (1, 1, 2)
+
+        def volume(product_id):
+            response = master.get(
+                API + "/stock",
+                params={
+                    "branch_id": str(scenario.branch),
+                    "product_id": str(product_id),
+                },
+            )
+            assert response.status_code == 200
+            return response.json()[0]["remaining_ml"]
+
+        assert (volume(scenario.dye40), volume(scenario.developer_ac)) == (25, 485)
+        revise_visit((line_b,), 1)
+        assert (
+            owner.put(
+                API + "/dikidi-mappings",
+                json={**mapping, "external_service_id": new_service.external_id},
+            ).status_code
+            == 200
+        )
+        addition = {
+            **draft(scenario),
+            "dikidi": {**link, "external_service_id": new_service.external_id},
+        }
+        for composition, seconds in (
+            ((line_b,), 1),
+            ((line_b, replace(line_a, quantity=2)), 2),
+        ):
+            revise_visit(composition, seconds)
+            rejected = confirm(
+                master, addition, preview(master, addition)["preview_token"]
+            )
+            assert rejected.status_code == 409, rejected.json()
+            assert (
+                rejected.json()["error"]["code"] == "camouflage_composition_unconfirmed"
+            )
+            assert records(session_factory) == (1, 1, 2)
+            assert (volume(scenario.dye40), volume(scenario.developer_ac)) == (25, 485)
+            assert confirm(master, original, "0" * 64).json() == first.json()
+
+        revise_visit((line_b, line_a), 3)
+        added = confirm(master, addition, preview(master, addition)["preview_token"])
+        assert added.status_code == 200 and added.json()["status"] == "posted"
+        assert records(session_factory) == (2, 2, 3)
+        assert (volume(scenario.dye40), volume(scenario.developer_ac)) == (10, 470)
+
+
 def test_roles_and_product_scope(app, scenario, session_factory):
     with (
         TestClient(app) as master,

@@ -216,22 +216,29 @@ def _require_unused_line(session: Session, link: ScopedProcedureLink | None) -> 
     if link is None:
         return
     table = InventoryCamouflageProcedure
-    confirmed_ordinals = session.scalars(
-        select(table.dikidi_service_ordinal).where(
-            table.dikidi_source_id == link.source_id,
-            table.dikidi_visit_id == link.external.external_visit_id,
-            table.dikidi_service_id == link.external.external_service_id,
+    confirmed_lines = {
+        (service_id, ordinal)
+        for service_id, ordinal in session.execute(
+            select(table.dikidi_service_id, table.dikidi_service_ordinal).where(
+                table.dikidi_source_id == link.source_id,
+                table.dikidi_visit_id == link.external.external_visit_id,
+            )
         )
-    ).all()
-    if link.external.service_ordinal in confirmed_ordinals:
+    }
+    for service_id, ordinal in confirmed_lines:
+        observed_count = link.observed_service_counts.get(service_id)
+        if observed_count is None or ordinal > observed_count:
+            raise APIError(
+                409,
+                "camouflage_composition_unconfirmed",
+                "состав визита DIKIDI изменился после подтверждения услуги, нужна сверка",
+            )
+    if (
+        link.external.external_service_id,
+        link.external.service_ordinal,
+    ) in confirmed_lines:
         raise APIError(
             409, "camouflage_line_conflict", "позиция визита уже подтверждена"
-        )
-    if any(ordinal > link.observed_service_count for ordinal in confirmed_ordinals):
-        raise APIError(
-            409,
-            "camouflage_composition_unconfirmed",
-            "состав визита DIKIDI изменился после подтверждения услуги",
         )
 
 

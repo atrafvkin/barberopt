@@ -35,7 +35,7 @@ _DIKIDI_LINE_NAMESPACE = uuid5(
 class ScopedProcedureLink:
     source_id: UUID
     external: DikidiProcedureView
-    observed_service_count: int
+    observed_service_counts: dict[str, int | None]
 
 
 def _connection(
@@ -143,29 +143,23 @@ def list_mappings(
     return [_mapping_view(connection, row) for row in mappings]
 
 
-def _observed_service_count(visit: DikidiVisit, reference: DikidiProcedureRef) -> int:
+def _observed_service_counts(visit: DikidiVisit) -> dict[str, int | None]:
     if (visit.evidence or {}).get("services_complete") is not True:
         raise APIError(
             409,
             "camouflage_composition_unconfirmed",
             "состав визита DIKIDI не подтверждён",
         )
-    matching = [
-        line
-        for line in visit.services
-        if line.get("external_id") == reference.external_service_id
-    ]
-    if any(line.get("quantity") not in {None, 1} for line in matching):
-        raise APIError(
-            409,
-            "camouflage_composition_unconfirmed",
-            "сводная строка DIKIDI не подтверждает отдельные позиции услуги",
-        )
-    if reference.service_ordinal > len(matching):
-        raise APIError(
-            409, "camouflage_line_unavailable", "указанной позиции нет в составе визита"
-        )
-    return len(matching)
+    quantities: dict[str, list[int | None]] = {}
+    for line in visit.services:
+        if service_id := line.get("external_id"):
+            quantities.setdefault(service_id, []).append(line.get("quantity"))
+    return {
+        service_id: len(rows)
+        if all(quantity in {None, 1} for quantity in rows)
+        else None
+        for service_id, rows in quantities.items()
+    }
 
 
 def _line_id(connection: DikidiConnection, reference: DikidiProcedureRef) -> UUID:
@@ -236,7 +230,18 @@ def resolve_link(
         raise APIError(
             409, "camouflage_visit_conflict", "статус записи DIKIDI требует сверки"
         )
-    observed_count = _observed_service_count(visit, link)
+    observed_counts = _observed_service_counts(visit)
+    count = observed_counts.get(link.external_service_id, 0)
+    if count is None:
+        raise APIError(
+            409,
+            "camouflage_composition_unconfirmed",
+            "сводная строка DIKIDI не подтверждает отдельные позиции услуги",
+        )
+    if link.service_ordinal > count:
+        raise APIError(
+            409, "camouflage_line_unavailable", "указанной позиции нет в составе визита"
+        )
     return ScopedProcedureLink(
         source_id=source.id,
         external=DikidiProcedureView(
@@ -245,5 +250,5 @@ def resolve_link(
             project_id=connection.project_id,
             visit_revision=visit.revision,
         ),
-        observed_service_count=observed_count,
+        observed_service_counts=observed_counts,
     )
