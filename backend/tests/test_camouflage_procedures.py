@@ -900,9 +900,11 @@ def test_dikidi_addition_requires_preserving_all_confirmed_slots(
             assert (volume(scenario.dye40), volume(scenario.developer_ac)) == (25, 485)
             assert confirm(master, original, "0" * 64).json() == first.json()
 
-        revise_visit((line_b, line_a), 3)
+        # A distinct line must explicitly replace the earlier observed group quantity.
+        revise_visit((line_b, replace(line_a, quantity=1)), 3)
         added = confirm(master, addition, preview(master, addition)["preview_token"])
-        assert added.status_code == 200 and added.json()["status"] == "posted"
+        assert added.status_code == 200, added.json()
+        assert added.json()["status"] == "posted"
         assert records(session_factory) == (2, 2, 3)
         assert (volume(scenario.dye40), volume(scenario.developer_ac)) == (10, 470)
 
