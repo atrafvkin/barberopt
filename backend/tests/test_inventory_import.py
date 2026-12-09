@@ -201,7 +201,8 @@ def test_corrupt_workbook_and_unsafe_output_fail_closed(tmp_path):
     ("environment", "url"),
     [
         ("production", "postgresql+psycopg://127.0.0.1/barberopt_test"),
-        ("local", "postgresql+psycopg://127.0.0.1/barberopt"),
+        ("production", "postgresql+psycopg://127.0.0.1/barberopt"),
+        ("local", "postgresql+psycopg://127.0.0.1/other_local"),
         ("local", "postgresql+psycopg://database.invalid/barberopt_test"),
         (
             "local",
@@ -212,6 +213,11 @@ def test_corrupt_workbook_and_unsafe_output_fail_closed(tmp_path):
 def test_catalog_writes_require_explicit_local_target(environment, url):
     with pytest.raises(CatalogError, match="dedicated_local_database_required"):
         local_database_url(Settings(environment=environment, database_url=url))
+
+
+def test_catalog_accepts_default_local_postgres_database():
+    url = "postgresql+psycopg://127.0.0.1/barberopt"
+    assert local_database_url(Settings(environment="local", database_url=url)) == url
 
 
 def test_import_twice_preserves_identity_and_creates_no_stock(

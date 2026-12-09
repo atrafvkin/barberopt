@@ -701,7 +701,10 @@ def local_database_url(settings: Settings) -> str:
         settings.environment != "local"
         or target.host not in {"127.0.0.1", "::1", "localhost"}
         or not target.database
-        or not target.database.endswith(("_demo", "_test"))
+        or (
+            target.database != "barberopt"
+            and not target.database.endswith(("_demo", "_test"))
+        )
         or target.query
         or os.environ.get("PGHOSTADDR")
         or os.environ.get("PGSERVICE")
