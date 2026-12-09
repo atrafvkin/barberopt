@@ -15,6 +15,12 @@ from barberopt.integrations.models import (
     ImportRun,
     ServiceReference,
 )
+from barberopt.inventory.camouflage_procedure_models import (
+    InventoryCamouflagePosting,
+    InventoryCamouflageProcedure,
+    InventoryCamouflageRule,
+    InventoryCamouflageServiceMap,
+)
 from barberopt.inventory.camouflage_stock_models import (
     CamouflagePackage,
     CamouflageVolumeEvent,
@@ -60,6 +66,10 @@ __all__ = [
     "InventoryAdminGrant",
     "InventoryBalance",
     "InventoryBranchSettings",
+    "InventoryCamouflagePosting",
+    "InventoryCamouflageProcedure",
+    "InventoryCamouflageRule",
+    "InventoryCamouflageServiceMap",
     "InventoryCategory",
     "InventoryChairPreference",
     "InventoryLocation",
