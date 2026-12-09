@@ -18,8 +18,13 @@ from urllib.parse import urlsplit
 from uuid import UUID
 from zipfile import ZipFile
 
-from defusedxml.ElementTree import iterparse
+from defusedxml.ElementTree import fromstring, iterparse
 from openpyxl import load_workbook
+from openpyxl.packaging.manifest import Manifest
+from openpyxl.reader.excel import _find_workbook_part
+from openpyxl.reader.workbook import WorkbookParser
+from openpyxl.worksheet.cell_range import CellRange
+from openpyxl.xml.constants import ARC_CONTENT_TYPES
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.engine import make_url
@@ -272,19 +277,38 @@ def _check_archive(data: bytes) -> None:
                 or any(member.flag_bits & 1 for member in members)
             ):
                 raise CatalogError("workbook_limits")
+            package = Manifest.from_tree(fromstring(archive.read(ARC_CONTENT_TYPES)))
+            workbook_part = _find_workbook_part(package).PartName[1:]
+            workbook = WorkbookParser(archive, workbook_part, keep_links=False)
+            workbook.parse()
+            if len(workbook.sheets) > MAX_ARCHIVE_MEMBERS:
+                raise CatalogError("workbook_limits")
+            # Match the worksheet parts the loader will parse, including hidden sheets.
+            names = set(archive.namelist())
+            targets = []
+            for sheet in workbook.sheets:
+                if sheet.id:
+                    relationship = workbook.rels[sheet.id]
+                    if (
+                        "chartsheet" not in relationship.Type
+                        and relationship.target in names
+                    ):
+                        targets.append(relationship.target)
+
             cells = 0
-            for member in members:
-                if not (
-                    member.filename.startswith("xl/worksheets/")
-                    and member.filename.endswith(".xml")
-                ):
-                    continue
-                with archive.open(member) as content:
+            for target in targets:
+                with archive.open(target) as content:
                     for _, node in iterparse(content, events=("end",)):
                         if node.tag.endswith("}c"):
                             cells += 1
-                            if cells > MAX_WORKBOOK_CELLS:
-                                raise CatalogError("workbook_limits")
+                        elif node.tag.endswith("}mergeCell"):
+                            reference = node.get("ref", "")
+                            if not reference or len(reference) > 32 or "!" in reference:
+                                raise CatalogError("invalid_workbook")
+                            merged = CellRange(reference)
+                            cells += merged.size["rows"] * merged.size["columns"]
+                        if cells > MAX_WORKBOOK_CELLS:
+                            raise CatalogError("workbook_limits")
                         node.clear()
     except CatalogError:
         raise

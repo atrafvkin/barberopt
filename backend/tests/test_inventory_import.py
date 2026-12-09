@@ -6,6 +6,7 @@ from openpyxl import Workbook
 from sqlalchemy import func, select
 
 from barberopt.config import Settings
+from barberopt.inventory import catalog_import
 from barberopt.inventory.catalog_import import (
     CatalogError,
     apply_catalog,
@@ -181,6 +182,34 @@ def test_formula_and_small_package_pieces_require_review(tmp_path):
     )
     with pytest.raises(CatalogError, match="invalid_small_consumable_units"):
         plan_workbook(workbook, approved)
+
+
+def test_merge_areas_count_toward_preflight_budget_before_loading(
+    tmp_path, monkeypatch
+):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Каталог"
+    sheet.append(["Категория", "Название на русском", "Фасовка"])
+    sheet.append(["Учебная категория", "Учебный товар", "1 шт"])
+    other = workbook.create_sheet("Услуги")
+    other.sheet_state = "hidden"
+    other["A1"] = "служебная запись"
+    other.merge_cells("A1:B2")
+    path = tmp_path / "small-merge.xlsx"
+    workbook.save(path)
+    workbook.close()
+
+    assert plan_workbook(path).counts()["rows"] == 1
+
+    def unexpected_load(*_args, **_kwargs):
+        pytest.fail("the worksheet budget should be checked before loading")
+
+    # Seven written cells and a four-cell merge fit separately, but not together.
+    monkeypatch.setattr(catalog_import, "MAX_WORKBOOK_CELLS", 9)
+    monkeypatch.setattr(catalog_import, "load_workbook", unexpected_load)
+    with pytest.raises(CatalogError, match="workbook_limits"):
+        plan_workbook(path)
 
 
 def test_corrupt_workbook_and_unsafe_output_fail_closed(tmp_path):
