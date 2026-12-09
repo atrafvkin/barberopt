@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from barberopt.scheduling.workday_models import Workday
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from test_camouflage_procedures import HEADERS, OTHER_MASTER, login
@@ -28,6 +27,7 @@ from barberopt.scheduling.workday_inventory_models import (
     WorkdayCamouflageLink,
     WorkdaySaleLink,
 )
+from barberopt.scheduling.workday_models import Workday
 
 INVENTORY = "/api/v1/inventory"
 WORKDAYS = "/api/v1/workdays"
@@ -223,11 +223,13 @@ def test_full_workday_1880_and_no_repeat_stock(app, scenario, retail, session_fa
         final_request = report_payload(edit, prepared, "workday-closed")
         final = send(client, day + "/report/confirm", final_request)
         assert final["state"] == "complete", final
-        assert final["snapshot"]["totals"]["earnings_kopecks"] == 188_000
-        assert (
-            final["snapshot"]["totals"]["barbershop_share_before_expenses_kopecks"]
-            == 307_000
-        )
+        totals = final["snapshot"]["totals"]
+        assert totals["ordinary_reward_kopecks"] == 121_500
+        assert totals["camouflage_reward_kopecks"] == 31_500
+        assert totals["sales_reward_kopecks"] == 10_000
+        assert totals["tips_kopecks"] == 25_000
+        assert totals["earnings_kopecks"] == 188_000
+        assert totals["barbershop_share_before_expenses_kopecks"] == 307_000
         assert send(client, day + "/report/confirm", final_request) == final
         assert send(client, day + "/sales", replay) == missed
         assert send(client, INVENTORY + "/operations", original) == native
@@ -276,22 +278,32 @@ def test_full_workday_1880_and_no_repeat_stock(app, scenario, retail, session_fa
             for row in session.scalars(select(CamouflagePackage))
         }
         assert remaining == {scenario.dye60: 45, scenario.developer_kondor: 485}
-        assert (
-            session.scalar(
-                select(func.count())
-                .select_from(InventoryMovement)
-                .where(InventoryMovement.part == "sale")
-            )
-            == 2
+        sales = session.scalars(
+            select(InventoryMovement).where(InventoryMovement.part == "sale")
         )
-        assert (
-            session.scalar(
-                select(func.count())
-                .select_from(CamouflageVolumeEvent)
-                .where(CamouflageVolumeEvent.action == "procedure")
+        assert {
+            (row.product_id, row.quantity_before, row.quantity_after) for row in sales
+        } == {
+            (retail.first, 5, 4),
+            (retail.second, 5, 4),
+        }
+        spent = session.scalars(
+            select(CamouflageVolumeEvent.delta_ml).where(
+                CamouflageVolumeEvent.action == "procedure"
             )
-            == 2
-        )
+        ).all()
+        assert spent == [-15, -15]
+        for product in (scenario.dye60, scenario.developer_kondor):
+            common = session.get(
+                InventoryBalance,
+                (
+                    scenario.organization_id,
+                    scenario.branch,
+                    scenario.common,
+                    product,
+                ),
+            )
+            assert common.quantity == 1
         assert session.scalar(select(func.count()).select_from(WorkdaySaleLink)) == 2
         assert (
             session.scalar(select(func.count()).select_from(WorkdayCamouflageLink)) == 1
