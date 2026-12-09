@@ -6,9 +6,13 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool, field_validator
 
+from barberopt.inventory.camouflage_stock_schemas import (
+    MAX_OPEN_PACKAGES,
+    CamouflageShortage,
+    CamouflageSystem,
+)
 from barberopt.inventory.operations_schemas import Comment, InputModel
 
-type CamouflageSystem = Literal["american_crew", "kondor"]
 type ProcedureKind = Literal["head", "beard"]
 type RewardStatus = Literal["calculated", "unknown_price", "owner_decision"]
 type PostingStatus = Literal["posted", "reconciliation_required"]
@@ -19,7 +23,7 @@ BASIS_POINTS = 10_000
 MoneyKopecks = Annotated[int, Field(strict=True, ge=0, le=MAX_MONEY_KOPECKS)]
 NormML = Annotated[int, Field(strict=True, ge=1, le=MAX_NORM_ML)]
 RateBPS = Annotated[int, Field(strict=True, ge=0, le=BASIS_POINTS)]
-OpeningQuantity = Annotated[int, Field(strict=True, ge=0, le=100)]
+OpeningQuantity = Annotated[int, Field(strict=True, ge=0, le=MAX_OPEN_PACKAGES)]
 PreviewToken = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 ExternalIdentifier = Annotated[
     str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
@@ -143,19 +147,9 @@ class ReconciliationConfirmation(InputModel):
     reason: Comment
 
 
-class StockShortage(BaseModel):
-    product_id: UUID
-    required_ml: int
-    available_ml: int | None
-    missing_ml: int | None
-    closed_packages: int | None
-    requested_open_packages: int
-    code: str
-
-
 class ProcedurePreview(RewardPreview):
     can_post: bool
-    shortages: list[StockShortage]
+    shortages: list[CamouflageShortage]
     preview_token: PreviewToken
 
 
@@ -178,7 +172,7 @@ class ProcedureView(RewardPreview):
     developer_product_id: UUID
     shade: str
     dikidi: DikidiProcedureView | None
-    initial_shortages: list[StockShortage]
+    initial_shortages: list[CamouflageShortage]
     status: PostingStatus
     posting: ProcedurePostingView | None
 

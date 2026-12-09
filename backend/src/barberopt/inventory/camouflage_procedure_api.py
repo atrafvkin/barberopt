@@ -8,7 +8,6 @@ from barberopt.auth.dependencies import CurrentAccount
 from barberopt.db import DatabaseSession
 from barberopt.inventory.camouflage_dikidi import list_mappings, put_mapping
 from barberopt.inventory.camouflage_procedure_schemas import (
-    CamouflageSystem,
     DikidiMappingInput,
     DikidiMappingView,
     NormativeConsumptionRow,
@@ -41,6 +40,7 @@ from barberopt.inventory.camouflage_rules import (
     reward_preview,
     rule_history,
 )
+from barberopt.inventory.camouflage_stock_schemas import CamouflageSystem
 from barberopt.inventory.operations_api import Limit, Offset, mutation_header
 from barberopt.inventory.operations_schemas import InventoryError
 

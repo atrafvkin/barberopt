@@ -12,7 +12,6 @@ from barberopt.inventory.camouflage_procedure_models import InventoryCamouflageR
 from barberopt.inventory.camouflage_procedure_schemas import (
     BASIS_POINTS,
     AppliedRule,
-    CamouflageSystem,
     ProcedureKind,
     RewardPreview,
     RewardPreviewInput,
@@ -20,6 +19,7 @@ from barberopt.inventory.camouflage_procedure_schemas import (
     RuleParameters,
     RuleView,
 )
+from barberopt.inventory.camouflage_stock_schemas import CamouflageSystem
 from barberopt.organizations.models import Organization
 
 SYSTEMS: tuple[CamouflageSystem, ...] = ("american_crew", "kondor")
@@ -94,13 +94,16 @@ def publish_rule(
     now = datetime.now(UTC)
     latest = current_rule(session, account, system, now)
     persist_rule(session, latest)
+    values = parameters.model_dump()
+    if all(getattr(latest, name) == value for name, value in values.items()):
+        return rule_view(latest)
     version = InventoryCamouflageRule(
         organization_id=account.organization_id,
         system=system,
         version=latest.version + 1,
         effective_at=now,
         published_by_account_id=account.id,
-        **parameters.model_dump(),
+        **values,
     )
     session.add(version)
     session.flush()

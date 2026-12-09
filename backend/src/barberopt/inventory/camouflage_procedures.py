@@ -25,7 +25,6 @@ from barberopt.inventory.camouflage_procedure_models import (
 )
 from barberopt.inventory.camouflage_procedure_schemas import (
     AppliedRule,
-    CamouflageSystem,
     DikidiProcedureView,
     NormativeConsumptionRow,
     PhysicalOpening,
@@ -38,7 +37,6 @@ from barberopt.inventory.camouflage_procedure_schemas import (
     ProcedureView,
     ReconciliationConfirmation,
     RewardResult,
-    StockShortage,
 )
 from barberopt.inventory.camouflage_rules import (
     apply_rule,
@@ -51,6 +49,10 @@ from barberopt.inventory.camouflage_stock import (
     ConsumptionPlan,
     plan_camouflage_consumption,
     post_camouflage_consumption,
+)
+from barberopt.inventory.camouflage_stock_schemas import (
+    CamouflageShortage,
+    CamouflageSystem,
 )
 from barberopt.inventory.models import InventoryProduct
 
@@ -123,9 +125,7 @@ def _preview(
         rule=rule,
         reward=reward,
         can_post=not plan.shortages,
-        shortages=[
-            StockShortage.model_validate(row.model_dump()) for row in plan.shortages
-        ],
+        shortages=list(plan.shortages),
         preview_token=token,
     )
 
@@ -409,7 +409,7 @@ def procedure_view(
         reward=_stored_reward(row),
         dikidi=link,
         initial_shortages=[
-            StockShortage.model_validate(item) for item in row.initial_shortages
+            CamouflageShortage.model_validate(item) for item in row.initial_shortages
         ],
         status="posted" if posting is not None else "reconciliation_required",
         posting=(
