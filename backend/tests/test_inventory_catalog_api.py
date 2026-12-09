@@ -574,7 +574,7 @@ def test_archive_keeps_movements_and_cannot_strand_stock(
         delete(InventoryOperation),
         update(InventoryMovement).values(comment="недопустимое изменение"),
         delete(InventoryMovement),
-        text("TRUNCATE inventory_movements, inventory_operations"),
+        text("TRUNCATE inventory_movements, inventory_operations CASCADE"),
     ):
         with (
             pytest.raises(IntegrityError) as failure,
