@@ -216,18 +216,22 @@ def _require_unused_line(session: Session, link: ScopedProcedureLink | None) -> 
     if link is None:
         return
     table = InventoryCamouflageProcedure
-    if (
-        session.scalar(
-            select(table.id).where(
-                table.dikidi_source_id == link.source_id,
-                table.dikidi_visit_id == link.external.external_visit_id,
-                table.dikidi_line_id == link.external.line_id,
-            )
+    confirmed_ordinals = session.scalars(
+        select(table.dikidi_service_ordinal).where(
+            table.dikidi_source_id == link.source_id,
+            table.dikidi_visit_id == link.external.external_visit_id,
+            table.dikidi_service_id == link.external.external_service_id,
         )
-        is not None
-    ):
+    ).all()
+    if link.external.service_ordinal in confirmed_ordinals:
         raise APIError(
             409, "camouflage_line_conflict", "позиция визита уже подтверждена"
+        )
+    if any(ordinal > link.observed_service_count for ordinal in confirmed_ordinals):
+        raise APIError(
+            409,
+            "camouflage_composition_unconfirmed",
+            "состав визита DIKIDI изменился после подтверждения услуги",
         )
 
 
@@ -318,6 +322,8 @@ def confirm_procedure(
         service_price_kopecks=reward.service_price_kopecks,
         reward_status=reward.status,
         reward_kopecks=reward.reward_kopecks,
+        initial_dye_packages=procedure.opening.dye_packages,
+        initial_developer_packages=procedure.opening.developer_packages,
         initial_shortages=[
             shortage.model_dump(mode="json") for shortage in prepared.preview.shortages
         ],
@@ -329,6 +335,9 @@ def confirm_procedure(
         else None,
         dikidi_visit_id=external.external_visit_id if external is not None else None,
         dikidi_line_id=external.line_id if external is not None else None,
+        dikidi_service_ordinal=external.service_ordinal
+        if external is not None
+        else None,
         dikidi_visit_revision=external.visit_revision if external is not None else None,
     )
     session.add(row)
@@ -401,6 +410,7 @@ def procedure_view(
             external_service_id=row.dikidi_service_id,
             external_visit_id=row.dikidi_visit_id,
             line_id=row.dikidi_line_id,
+            service_ordinal=row.dikidi_service_ordinal,
             project_id=row.dikidi_project_id,
             visit_revision=row.dikidi_visit_revision,
         )
@@ -418,6 +428,10 @@ def procedure_view(
         rule=_stored_rule(row),
         reward=_stored_reward(row),
         dikidi=link,
+        initial_opening=PhysicalOpening(
+            dye_packages=row.initial_dye_packages,
+            developer_packages=row.initial_developer_packages,
+        ),
         initial_shortages=[
             CamouflageShortage.model_validate(item) for item in row.initial_shortages
         ],

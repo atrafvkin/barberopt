@@ -21,9 +21,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 from barberopt.db import Base, Timestamped
 from barberopt.inventory.camouflage_procedure_schemas import (
     BASIS_POINTS,
+    MAX_DIKIDI_SERVICE_ORDINAL,
     MAX_MONEY_KOPECKS,
     MAX_NORM_ML,
 )
+from barberopt.inventory.camouflage_stock_schemas import MAX_OPEN_PACKAGES
 
 SYSTEM_CHECK = "system IN ('american_crew', 'kondor')"
 KIND_CHECK = "procedure_kind IN ('head', 'beard')"
@@ -106,7 +108,8 @@ class InventoryCamouflageProcedure(Base):
         UniqueConstraint(
             "dikidi_source_id",
             "dikidi_visit_id",
-            "dikidi_line_id",
+            "dikidi_service_id",
+            "dikidi_service_ordinal",
             name="uq_camouflage_dikidi_occurrence",
         ),
         ForeignKeyConstraint(
@@ -177,12 +180,19 @@ class InventoryCamouflageProcedure(Base):
         CheckConstraint(
             "(dikidi_connection_id IS NULL AND dikidi_project_id IS NULL "
             "AND dikidi_source_id IS NULL AND dikidi_service_id IS NULL AND dikidi_visit_id IS NULL "
-            "AND dikidi_line_id IS NULL AND dikidi_visit_revision IS NULL) OR "
+            "AND dikidi_line_id IS NULL AND dikidi_service_ordinal IS NULL "
+            "AND dikidi_visit_revision IS NULL) OR "
             "(dikidi_connection_id IS NOT NULL AND dikidi_project_id IS NOT NULL "
             "AND dikidi_source_id IS NOT NULL AND dikidi_service_id IS NOT NULL AND dikidi_visit_id IS NOT NULL "
-            "AND dikidi_line_id IS NOT NULL AND dikidi_visit_revision IS NOT NULL "
-            "AND dikidi_visit_revision > 0)",
+            "AND dikidi_line_id IS NOT NULL AND dikidi_service_ordinal IS NOT NULL "
+            f"AND dikidi_service_ordinal BETWEEN 1 AND {MAX_DIKIDI_SERVICE_ORDINAL} "
+            "AND dikidi_visit_revision IS NOT NULL AND dikidi_visit_revision > 0)",
             name="ck_camouflage_procedure_dikidi_ref",
+        ),
+        CheckConstraint(
+            f"initial_dye_packages BETWEEN 0 AND {MAX_OPEN_PACKAGES} "
+            f"AND initial_developer_packages BETWEEN 0 AND {MAX_OPEN_PACKAGES}",
+            name="ck_camouflage_procedure_initial_opening",
         ),
         CheckConstraint(
             "jsonb_typeof(initial_shortages) = 'array'",
@@ -219,6 +229,8 @@ class InventoryCamouflageProcedure(Base):
     service_price_kopecks: Mapped[int | None] = mapped_column(BigInteger)
     reward_status: Mapped[str] = mapped_column(String(14))
     reward_kopecks: Mapped[int | None] = mapped_column(BigInteger)
+    initial_dye_packages: Mapped[int]
+    initial_developer_packages: Mapped[int]
     initial_shortages: Mapped[list[dict]] = mapped_column(JSONB)
     dikidi_connection_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("dikidi_connections.id")
@@ -228,6 +240,7 @@ class InventoryCamouflageProcedure(Base):
     dikidi_visit_id: Mapped[str | None] = mapped_column(String(160))
     dikidi_service_id: Mapped[str | None] = mapped_column(String(64))
     dikidi_line_id: Mapped[UUID | None]
+    dikidi_service_ordinal: Mapped[int | None]
     dikidi_visit_revision: Mapped[int | None]
 
 

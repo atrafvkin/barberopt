@@ -1,8 +1,9 @@
 """Explicit classification of a scoped CRM service, without automatic stock writes."""
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -19,16 +20,22 @@ from barberopt.inventory.camouflage_procedure_models import (
 from barberopt.inventory.camouflage_procedure_schemas import (
     DikidiMappingInput,
     DikidiMappingView,
+    DikidiProcedureRef,
     DikidiProcedureView,
     ProcedureInput,
 )
 from barberopt.inventory.camouflage_rules import require_camouflage_owner
+
+_DIKIDI_LINE_NAMESPACE = uuid5(
+    NAMESPACE_URL, "barberopt://inventory/camouflage/dikidi-service-slot/v1"
+)
 
 
 @dataclass(frozen=True, slots=True)
 class ScopedProcedureLink:
     source_id: UUID
     external: DikidiProcedureView
+    observed_service_count: int
 
 
 def _connection(
@@ -136,6 +143,46 @@ def list_mappings(
     return [_mapping_view(connection, row) for row in mappings]
 
 
+def _observed_service_count(visit: DikidiVisit, reference: DikidiProcedureRef) -> int:
+    if (visit.evidence or {}).get("services_complete") is not True:
+        raise APIError(
+            409,
+            "camouflage_composition_unconfirmed",
+            "состав визита DIKIDI не подтверждён",
+        )
+    matching = [
+        line
+        for line in visit.services
+        if line.get("external_id") == reference.external_service_id
+    ]
+    if any(line.get("quantity") not in {None, 1} for line in matching):
+        raise APIError(
+            409,
+            "camouflage_composition_unconfirmed",
+            "сводная строка DIKIDI не подтверждает отдельные позиции услуги",
+        )
+    if reference.service_ordinal > len(matching):
+        raise APIError(
+            409, "camouflage_line_unavailable", "указанной позиции нет в составе визита"
+        )
+    return len(matching)
+
+
+def _line_id(connection: DikidiConnection, reference: DikidiProcedureRef) -> UUID:
+    # Counting same-ID lines is independent of names, prices and the order of the visit.
+    key = json.dumps(
+        (
+            str(connection.id),
+            connection.project_id,
+            reference.external_visit_id,
+            reference.external_service_id,
+            reference.service_ordinal,
+        ),
+        separators=(",", ":"),
+    )
+    return uuid5(_DIKIDI_LINE_NAMESPACE, key)
+
+
 def resolve_link(
     session: Session,
     account: Account,
@@ -189,19 +236,14 @@ def resolve_link(
         raise APIError(
             409, "camouflage_visit_conflict", "статус записи DIKIDI требует сверки"
         )
-    if not any(
-        row.get("external_id") == link.external_service_id for row in visit.services
-    ):
-        raise APIError(
-            409,
-            "camouflage_line_unavailable",
-            "услуга отсутствует в сохранённом составе визита",
-        )
+    observed_count = _observed_service_count(visit, link)
     return ScopedProcedureLink(
         source_id=source.id,
         external=DikidiProcedureView(
             **link.model_dump(),
+            line_id=_line_id(connection, link),
             project_id=connection.project_id,
             visit_revision=visit.revision,
         ),
+        observed_service_count=observed_count,
     )

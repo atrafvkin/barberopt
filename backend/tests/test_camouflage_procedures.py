@@ -22,6 +22,7 @@ from barberopt.integrations.dikidi_data.contracts import (
     ServiceObservation,
     VisitObservation,
 )
+from barberopt.integrations.dikidi_data.models import DikidiVisit
 from barberopt.integrations.dikidi_data.sync import apply_observation, bind_employee
 from barberopt.inventory.camouflage_procedure_models import (
     InventoryCamouflagePosting,
@@ -368,6 +369,11 @@ def test_shortage_keeps_fact_and_reconciliation_preserves_version(
         waiting = response.json()
         assert waiting["status"] == "reconciliation_required"
         assert waiting["initial_shortages"] == plan["shortages"]
+        assert waiting["initial_opening"] == {
+            "dye_packages": 2,
+            "developer_packages": 0,
+        }
+        assert master.get(API + f"/procedures/{waiting['id']}").json() == waiting
         assert waiting["posting"] is None
         assert measure(session_factory, scenario, scenario.dye40) == (5, 0)
         assert measure(session_factory, scenario, scenario.developer_ac) == (5, 0)
@@ -424,6 +430,7 @@ def test_shortage_keeps_fact_and_reconciliation_preserves_version(
         row = settled.json()
         assert row["status"] == "posted"
         assert row["posting"]["reason"] == command["reason"]
+        assert row["initial_opening"] == waiting["initial_opening"]
         assert row["rule"] == waiting["rule"] and row["reward"] == waiting["reward"]
         assert confirm(master, head, "0" * 64).json() == row
         assert owner.post(link, json=command).json() == row
@@ -534,6 +541,19 @@ def _observe_visits(session_factory, seed):
     )
     lines = (ServiceLine(service.name, service.external_id),) * 2
     statuses = ("planned", "cancelled", "no_show", "unknown", "arrived")
+    visits = tuple(
+        VisitObservation(
+            status + "-visit",
+            employee,
+            start,
+            status=status,
+            status_observed=True,
+            services=lines,
+            services_complete=True,
+        )
+        for status in statuses
+    )
+    arrived = visits[-1]
     snapshot = Observation(
         project,
         day,
@@ -541,17 +561,18 @@ def _observe_visits(session_factory, seed):
         services=Section("complete", (service,)),
         visits=Section(
             "complete",
-            tuple(
-                VisitObservation(
-                    status + "-visit",
-                    employee,
-                    start,
-                    status=status,
-                    status_observed=True,
-                    services=lines,
-                    services_complete=True,
-                )
-                for status in statuses
+            (
+                *visits,
+                replace(arrived, external_id="single-visit", services=lines[:1]),
+                replace(
+                    arrived, external_id="incomplete-visit", services_complete=False
+                ),
+                replace(arrived, external_id="empty-visit", services=()),
+                replace(
+                    arrived,
+                    external_id="aggregate-visit",
+                    services=(replace(lines[0], quantity=2),),
+                ),
             ),
         ),
     )
@@ -594,12 +615,12 @@ def test_dikidi_occurrences_are_separate_and_only_explicitly_confirmed(
     with TestClient(app) as master, TestClient(app) as owner:
         login(master, scenario)
         login(owner, scenario, Role.OWNER)
-        body = draft(scenario, opening={"dye_packages": 1, "developer_packages": 1})
+        body = draft(scenario)
         ref = {
             "connection_id": str(connection),
             "external_visit_id": "arrived-visit",
             "external_service_id": service,
-            "line_id": str(uuid4()),
+            "service_ordinal": 1,
         }
         request = {**body, "dikidi": ref}
         assert (
@@ -665,27 +686,95 @@ def test_dikidi_occurrences_are_separate_and_only_explicitly_confirmed(
         )
         assert records(session_factory) == (0, 0, 1)
 
-        planned = preview(master, request)
-        first = confirm(master, request, planned["preview_token"])
-        assert first.status_code == 200, first.json()
-        assert first.json()["dikidi"]["line_id"] == ref["line_id"]
-        repeated = {**draft(scenario), "dikidi": ref}
+        for external_visit_id, service_ordinal, error in (
+            ("single-visit", 2, "camouflage_line_unavailable"),
+            ("arrived-visit", 3, "camouflage_line_unavailable"),
+            ("empty-visit", 1, "camouflage_line_unavailable"),
+            ("incomplete-visit", 1, "camouflage_composition_unconfirmed"),
+            ("aggregate-visit", 1, "camouflage_composition_unconfirmed"),
+        ):
+            item = {
+                **request,
+                "dikidi": {
+                    **ref,
+                    "external_visit_id": external_visit_id,
+                    "service_ordinal": service_ordinal,
+                },
+            }
+            response = master.post(API + "/procedures/preview", json=item)
+            assert response.status_code == 409, response.json()
+            assert response.json()["error"]["code"] == error
+
+        # A caller cannot invent a new CRM slot by changing either UUID.
+        single_ref = {**ref, "external_visit_id": "single-visit"}
+        single = {
+            **draft(scenario, opening={"dye_packages": 2, "developer_packages": 1}),
+            "dikidi": single_ref,
+        }
+        initial = confirm(master, single, preview(master, single)["preview_token"])
+        assert initial.status_code == 200 and initial.json()["status"] == "posted"
+        assert initial.json()["dikidi"]["service_ordinal"] == 1
+        assert UUID(initial.json()["dikidi"]["line_id"]).version == 5
+        assert records(session_factory) == (1, 1, 2)
+        assert measure(session_factory, scenario, scenario.dye40) == (3, 2)
+
+        changed = replace(
+            snapshot,
+            captured_at=snapshot.captured_at + timedelta(seconds=1),
+            visits=replace(
+                snapshot.visits,
+                rows=tuple(
+                    replace(visit, amount_minor=150_000)
+                    if visit.external_id == "single-visit"
+                    else visit
+                    for visit in snapshot.visits.rows
+                ),
+            ),
+        )
+        with session_factory.begin() as session:
+            for _ in range(2):
+                applied = apply_observation(
+                    session,
+                    organization_id=scenario.organization_id,
+                    branch_id=scenario.branch,
+                    observation=changed,
+                )
+                assert applied.status in {"success", "partial"}
+            revision = session.get(
+                DikidiVisit, (applied.source_id, "single-visit")
+            ).revision
+            assert revision > initial.json()["dikidi"]["visit_revision"]
+        assert records(session_factory) == (1, 1, 2)
+        repeated = {**draft(scenario), "dikidi": single_ref}
+        invented_id = {**repeated, "dikidi": {**single_ref, "line_id": str(uuid4())}}
+        assert (
+            master.post(API + "/procedures/preview", json=invented_id).status_code
+            == 422
+        )
         duplicate = confirm(
             master, repeated, preview(master, repeated)["preview_token"]
         )
         assert duplicate.status_code == 409
         assert duplicate.json()["error"]["code"] == "camouflage_line_conflict"
+        assert confirm(master, single, "0" * 64).json() == initial.json()
+        assert records(session_factory) == (1, 1, 2)
+        assert measure(session_factory, scenario, scenario.dye40) == (3, 2)
 
-        second = {**repeated, "dikidi": {**ref, "line_id": str(uuid4())}}
+        first = confirm(master, request, preview(master, request)["preview_token"])
+        assert first.status_code == 200 and first.json()["status"] == "posted"
+        assert first.json()["dikidi"]["service_ordinal"] == 1
+        second = {**draft(scenario), "dikidi": {**ref, "service_ordinal": 2}}
         saved = confirm(master, second, preview(master, second)["preview_token"])
-        assert saved.status_code == 200, saved.json()
+        assert saved.status_code == 200 and saved.json()["status"] == "posted"
         assert saved.json()["id"] != first.json()["id"]
+        assert saved.json()["dikidi"]["line_id"] != first.json()["dikidi"]["line_id"]
+        assert saved.json()["dikidi"]["service_ordinal"] == 2
         assert saved.json()["dikidi"]["external_visit_id"] == ref["external_visit_id"]
-        assert records(session_factory) == (2, 2, 3)
+        assert records(session_factory) == (3, 3, 4)
 
         cancelled = replace(
-            snapshot,
-            captured_at=snapshot.captured_at + timedelta(seconds=1),
+            changed,
+            captured_at=changed.captured_at + timedelta(seconds=1),
             visits=replace(
                 snapshot.visits,
                 rows=tuple(
@@ -704,7 +793,7 @@ def test_dikidi_occurrences_are_separate_and_only_explicitly_confirmed(
                 observation=cancelled,
             )
             assert applied.status in {"success", "partial"}
-        assert records(session_factory) == (2, 2, 3)
+        assert records(session_factory) == (3, 3, 4)
         assert confirm(master, request, "0" * 64).json() == first.json()
 
 

@@ -19,6 +19,7 @@ type PostingStatus = Literal["posted", "reconciliation_required"]
 
 MAX_MONEY_KOPECKS = 10**12
 MAX_NORM_ML = 10_000
+MAX_DIKIDI_SERVICE_ORDINAL = 50
 BASIS_POINTS = 10_000
 MoneyKopecks = Annotated[int, Field(strict=True, ge=0, le=MAX_MONEY_KOPECKS)]
 NormML = Annotated[int, Field(strict=True, ge=1, le=MAX_NORM_ML)]
@@ -92,15 +93,19 @@ class DikidiProcedureRef(InputModel):
     connection_id: UUID
     external_service_id: ExternalIdentifier
     external_visit_id: ExternalIdentifier
-    line_id: Annotated[
-        UUID,
+    service_ordinal: Annotated[
+        int,
         Field(
-            description="устойчивый ID позиции из отчёта мастера, отдельный для каждой услуги"
+            strict=True,
+            ge=1,
+            le=MAX_DIKIDI_SERVICE_ORDINAL,
+            description="номер среди наблюдаемых позиций одной услуги в визите",
         ),
     ]
 
 
 class DikidiProcedureView(DikidiProcedureRef):
+    line_id: UUID
     project_id: str
     visit_revision: int
 
@@ -174,6 +179,7 @@ class ProcedureView(RewardPreview):
     developer_product_id: UUID
     shade: str
     dikidi: DikidiProcedureView | None
+    initial_opening: PhysicalOpening
     initial_shortages: list[CamouflageShortage]
     status: PostingStatus
     posting: ProcedurePostingView | None
