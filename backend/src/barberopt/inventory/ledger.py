@@ -6,8 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from hmac import compare_digest, digest
-from secrets import token_bytes
+from hmac import compare_digest
 from uuid import UUID
 
 from sqlalchemy import select, tuple_
@@ -49,8 +48,6 @@ from barberopt.staff.models import Employee
 
 type BalanceKey = tuple[UUID, UUID, UUID]
 
-# A preview is ephemeral. If the API process restarts, ask the client to preview again.
-_PREVIEW_KEY = token_bytes(32)
 _RESTOCK_PARTS = ("issue_in", "move_in")
 _WORK_PLACES = {"common", "chair"}
 
@@ -474,7 +471,7 @@ def _json(value: object) -> bytes:
     ).encode()
 
 
-def _token(
+def _snapshot_version(
     account: Account,
     request_digest: str,
     intents: Sequence[Intent],
@@ -500,6 +497,7 @@ def _token(
         for intent in intents
     ]
     state = (
+        "inventory-preview-v1",
         account.organization_id,
         account.id,
         request_digest,
@@ -507,7 +505,7 @@ def _token(
         (last.operation_id, last.position) if last is not None else None,
         window,
     )
-    return digest(_PREVIEW_KEY, _json(state), "sha256").hex()
+    return sha256(_json(state)).hexdigest()
 
 
 def preview_operation(
@@ -520,7 +518,9 @@ def preview_operation(
     last, window = _recent_context(session, account.organization_id, intents)
     request_digest = sha256(_json(operation.model_dump(mode="json"))).hexdigest()
     return OperationPreview(
-        preview_token=_token(account, request_digest, intents, balances, last, window),
+        preview_token=_snapshot_version(
+            account, request_digest, intents, balances, last, window
+        ),
         movements=movements,
         recent_restock=_warning(last, window),
     )
@@ -667,7 +667,9 @@ def post_operation(
     intents = _plan(session, account, operation)
     balances = _balances(session, account.organization_id, intents)
     last, window = _recent_context(session, account.organization_id, intents)
-    expected = _token(account, request_digest, intents, balances, last, window)
+    expected = _snapshot_version(
+        account, request_digest, intents, balances, last, window
+    )
     if not compare_digest(command.preview_token, expected):
         raise APIError(409, "inventory_stale_preview", "обновите предпросмотр")
     if _warning(last, window) is not None and not command.acknowledge_recent:

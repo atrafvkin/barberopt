@@ -1,3 +1,7 @@
+import json
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -10,6 +14,7 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 from sqlalchemy import func, select
 
+from barberopt.auth.dependencies import SESSION_COOKIE
 from barberopt.auth.models import Account, AccountBranch, Role
 from barberopt.auth.security import password_hasher
 from barberopt.bootstrap import DEMO_ACCOUNTS, bootstrap_demo
@@ -251,6 +256,55 @@ def balance(client, location, product):
     assert response.status_code == 200, response.json()
     (row,) = response.json()
     return row
+
+
+def test_preview_is_usable_in_another_api_process(client, scenario):
+    login(client, scenario, Role.OWNER)
+    operation = receipt(scenario.first, (scenario.sale, 1, "туба"))
+    prepared = preview(client, operation)
+    key = "receipt-across-processes"
+    runner = """
+import json
+import sys
+from fastapi.testclient import TestClient
+from barberopt.auth.dependencies import SESSION_COOKIE
+from barberopt.main import create_app
+
+payload = json.load(sys.stdin)
+with TestClient(create_app()) as api:
+    api.cookies.set(SESSION_COOKIE, payload["session"])
+    result = api.post(
+        "/api/v1/inventory/operations",
+        headers={"X-Barberopt-Request": "1"},
+        json=payload["command"],
+    )
+    print(json.dumps({"status": result.status_code, "body": result.json()}))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", runner],
+        input=json.dumps(
+            {
+                "session": client.cookies.get(SESSION_COOKIE),
+                "command": {
+                    "operation": operation,
+                    "preview_token": prepared["preview_token"],
+                    "key": key,
+                },
+            }
+        ),
+        env={**os.environ, "BARBEROPT_ENVIRONMENT": "local"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    posted = json.loads(completed.stdout)
+    assert posted["status"] == 200, posted["body"]
+    replay = post(client, operation, prepared, key=key)
+    assert replay.status_code == 200
+    assert replay.json()["id"] == posted["body"]["id"]
+    rejected(post(client, operation, prepared), 409, "inventory_stale_preview")
+    assert balance(client, scenario.closed, scenario.sale)["quantity"] == 1
 
 
 def test_receipt_converts_units_atomically_and_requires_fresh_configuration(
