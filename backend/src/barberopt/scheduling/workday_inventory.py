@@ -61,25 +61,23 @@ def _digest(*parts: object) -> str:
     return sha256(_json(parts)).hexdigest()
 
 
-def _has_report(session: Session, day: Workday) -> bool:
-    # The report service also reads this module's inventory snapshot.
+def _has_final_report(session: Session, day: Workday) -> bool:
     from barberopt.scheduling.report_models import WorkdayReportVersion
 
-    return (
-        session.scalar(
-            select(WorkdayReportVersion.id)
-            .where(
-                WorkdayReportVersion.organization_id == day.organization_id,
-                WorkdayReportVersion.workday_id == day.id,
-            )
-            .limit(1)
+    latest = session.scalar(
+        select(WorkdayReportVersion.state)
+        .where(
+            WorkdayReportVersion.organization_id == day.organization_id,
+            WorkdayReportVersion.workday_id == day.id,
         )
-        is not None
+        .order_by(WorkdayReportVersion.version.desc())
+        .limit(1)
     )
+    return latest == "complete"
 
 
 def _require_mutable(session: Session, day: Workday) -> None:
-    if _has_report(session, day):
+    if _has_final_report(session, day):
         raise APIError(
             409,
             "workday_report_immutable",
@@ -123,7 +121,9 @@ def _current_day(
         )
         .limit(2)
     ).all()
-    return days[0] if len(days) == 1 and not _has_report(session, days[0]) else None
+    return (
+        days[0] if len(days) == 1 and not _has_final_report(session, days[0]) else None
+    )
 
 
 def _conflict() -> APIError:
