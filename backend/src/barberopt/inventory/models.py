@@ -24,6 +24,8 @@ from barberopt.db import Base, Timestamped
 MAX_QUANTITY = 1_000_000_000
 MAX_PURCHASE_FACTOR = 1_000_000
 MAX_RECENT_MINUTES = 1_440
+MAX_RETAIL_PRICE_KOPECKS = 9_007_199_254_740_991
+MAX_CONTAINER_CAPACITY_ML = 1_000_000
 
 ADMIN_CAPABILITIES = ("receipt", "move", "transfer", "count")
 OPERATION_KINDS = (
@@ -83,6 +85,22 @@ class InventoryProduct(Timestamped, Base):
             "(purchase_unit IS NOT NULL AND purchase_unit <> stock_unit))",
             name="ck_inventory_product_purchase_factor",
         ),
+        CheckConstraint(
+            "retail_price_kopecks IS NULL OR "
+            f"(retail_price_kopecks BETWEEN 0 AND {MAX_RETAIL_PRICE_KOPECKS} "
+            "AND retail_price_updated_at IS NOT NULL)",
+            name="ck_inventory_product_retail_price",
+        ),
+        CheckConstraint(
+            "(camouflage_system IS NULL AND camouflage_component IS NULL "
+            "AND container_capacity_ml IS NULL) OR "
+            "(camouflage_system IS NOT NULL AND camouflage_component IS NOT NULL "
+            "AND container_capacity_ml IS NOT NULL "
+            "AND camouflage_system IN ('american_crew', 'kondor') "
+            "AND camouflage_component IN ('dye', 'developer') "
+            f"AND container_capacity_ml BETWEEN 1 AND {MAX_CONTAINER_CAPACITY_ML})",
+            name="ck_inventory_product_camouflage",
+        ),
         Index("ix_inventory_product_category", "organization_id", "category_id"),
         Index("ix_inventory_product_name", "organization_id", "normalized_name"),
         Index("ix_inventory_product_sku", "organization_id", "normalized_sku"),
@@ -114,6 +132,12 @@ class InventoryProduct(Timestamped, Base):
     barcode: Mapped[str | None] = mapped_column(String(80))
     normalized_barcode: Mapped[str | None] = mapped_column(Text)
     manufacturer_url: Mapped[str | None] = mapped_column(String(2048))
+    retail_price_kopecks: Mapped[int | None] = mapped_column(BigInteger)
+    retail_price_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retail_price_import_source: Mapped[str | None] = mapped_column(String(160))
+    camouflage_system: Mapped[str | None] = mapped_column(String(24))
+    camouflage_component: Mapped[str | None] = mapped_column(String(16))
+    container_capacity_ml: Mapped[int | None]
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
