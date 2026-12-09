@@ -10,6 +10,10 @@ from sqlalchemy.orm import Session
 
 from barberopt.errors import APIError
 from barberopt.inventory.access import lock_inventory
+from barberopt.inventory.camouflage_procedure_models import (
+    InventoryCamouflagePosting,
+    InventoryCamouflageProcedure,
+)
 from barberopt.inventory.catalog_schemas import (
     CAMOUFLAGE_FIELDS,
     CATALOG_SOURCE_ATTRIBUTE,
@@ -448,6 +452,24 @@ def archive_product(
     ):
         raise APIError(
             409, "product_has_stock", "сначала учитывайте оставшийся запас товара"
+        )
+    pending = (
+        select(InventoryCamouflageProcedure.id)
+        .outerjoin(InventoryCamouflagePosting)
+        .where(
+            InventoryCamouflageProcedure.organization_id == organization_id,
+            or_(
+                InventoryCamouflageProcedure.dye_product_id == item.id,
+                InventoryCamouflageProcedure.developer_product_id == item.id,
+            ),
+            InventoryCamouflagePosting.operation_id.is_(None),
+        )
+    )
+    if session.scalar(select(pending.exists())):
+        raise APIError(
+            409,
+            "product_has_pending_camouflage",
+            "сначала завершите складскую сверку камуфляжа с этим товаром",
         )
     item.archived_at = datetime.now(UTC)
     session.flush()

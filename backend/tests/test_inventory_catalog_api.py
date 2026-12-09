@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
@@ -250,6 +251,114 @@ def defaults(client: TestClient, branch_id: UUID) -> dict:
     response = client.put(f"{API}/branches/{branch_id}/locations/defaults")
     assert response.status_code == 200
     return {location["kind"]: location["id"] for location in response.json()}
+
+
+def test_archive_waits_for_camouflage_reconciliation(client, scenario, session_factory):
+    login(client, scenario, Role.OWNER)
+    category_id = add_category(client)
+    dye, developer = (
+        add_product(
+            client,
+            sample(
+                category_id,
+                name=f"Учебный компонент {component}",
+                stock_unit=unit,
+                camouflage_system="american_crew",
+                camouflage_component=component,
+                container_capacity_ml=15,
+            ),
+        )
+        for component, unit in (("dye", "туба"), ("developer", "флакон"))
+    )
+    unrelated = add_product(client, sample(category_id))
+    locations = defaults(client, scenario.first)
+    with session_factory.begin() as session:
+        post_opening(
+            session,
+            session.get_one(Account, scenario.owner_id),
+            key="archive-test-confirmed-zero",
+            amounts=[
+                OpeningAmount(
+                    location_id=UUID(locations["common"]),
+                    product_id=UUID(dye),
+                    quantity=0,
+                )
+            ],
+            reason="Учебный подтверждённый ноль",
+        )
+
+    login(client, scenario, Role.MASTER)
+    procedures = f"{API}/camouflage/procedures"
+    procedure = {
+        "occurrence_id": str(uuid4()),
+        "branch_id": str(scenario.first),
+        "occurred_at": (datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
+        "procedure_kind": "beard",
+        "system": "american_crew",
+        "dye_product_id": dye,
+        "developer_product_id": developer,
+        "service_price_kopecks": None,
+    }
+    preview = client.post(f"{procedures}/preview", json=procedure)
+    assert preview.status_code == 200
+    assert not preview.json()["can_post"]
+    response = client.post(
+        f"{procedures}/confirm",
+        json={
+            "procedure": procedure,
+            "preview_token": preview.json()["preview_token"],
+            "actually_performed": True,
+        },
+    )
+    assert response.status_code == 200
+    waiting = response.json()
+    assert waiting["status"] == "reconciliation_required" and waiting["posting"] is None
+
+    login(client, scenario, Role.OWNER)
+    for product in (dye, developer):
+        blocked = client.post(f"{API}/products/{product}/archive")
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "product_has_pending_camouflage"
+        assert client.get(f"{API}/products/{product}").json()["archived_at"] is None
+    assert client.post(f"{API}/products/{unrelated}/archive").status_code == 200
+
+    with session_factory.begin() as session:
+        post_opening(
+            session,
+            session.get_one(Account, scenario.owner_id),
+            key="archive-test-stock-found",
+            amounts=[
+                OpeningAmount(
+                    location_id=UUID(locations[kind]),
+                    product_id=UUID(product),
+                    quantity=quantity,
+                )
+                for kind, product, quantity in (
+                    ("closed", dye, 1),
+                    ("closed", developer, 1),
+                    ("common", developer, 0),
+                )
+            ],
+            reason="Учебный остаток после сверки",
+        )
+    reconciliation = f"{procedures}/{waiting['id']}/reconciliation"
+    opening = {"dye_packages": 1, "developer_packages": 1}
+    ready = client.post(f"{reconciliation}/preview", json=opening)
+    assert ready.status_code == 200 and ready.json()["can_post"]
+    posted = client.post(
+        reconciliation,
+        json={
+            "opening": opening,
+            "physical_receipt_confirmed": True,
+            "preview_token": ready.json()["preview_token"],
+            "reason": "Учебная складская сверка",
+        },
+    )
+    assert posted.status_code == 200 and posted.json()["status"] == "posted"
+    for product in (dye, developer):
+        archived = client.post(f"{API}/products/{product}/archive")
+        assert archived.status_code == 200
+        assert archived.json()["archived_at"] is not None
 
 
 def test_catalog_variants_confirmation_and_admin_create(
