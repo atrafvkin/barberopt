@@ -423,6 +423,37 @@ def test_visible_journal_uses_selected_status_and_omits_customer_fields(local_pa
     assert "synthetic-private" not in json.dumps(asdict(result), default=str)
 
 
+def test_multiple_service_labels_open_one_verified_journal_card(local_page):
+    html = (
+        JOURNAL_HTML.replace(
+            '<span class="journal458-record-service">категория услуги</span>',
+            """<div class="journal458-record" data-record-id="399" data-date="2026-12-08 09:00:00">
+             <span class="journal458-record-service">чужая запись</span>
+           </div>
+           <span class="journal458-record-service" hidden>скрытый элемент</span>
+           <span class="journal458-record-service">категория услуги</span>
+           <span class="journal458-record-service">дополнительная услуга</span>""",
+            1,
+        )
+        + """
+    <script>
+      const nested = document.querySelector('.journal458-record[data-record-id="399"]');
+      nested.addEventListener('click', event => event.stopPropagation());
+      const section = document.querySelector('.services.clearfix');
+      const extra = section.querySelector('.service-item').cloneNode(true);
+      extra.dataset.serviceId = '502';
+      extra.querySelector('.filter-option').textContent = 'дополнительная услуга';
+      section.append(extra);
+    </script>
+    """
+    )
+    local_page.set_content(html)
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000, max_visits=1)
+    (visit,) = result.rows
+    assert visit.external_id == "301" and visit.services_complete is True
+    assert [line.external_id for line in visit.services] == ["501", "502"]
+
+
 def test_journal_arrival_proves_neither_work_nor_payment(local_page):
     selected = JOURNAL_HTML.replace(
         '<button data-client-status-id="1">Пришёл</button>',

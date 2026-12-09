@@ -682,10 +682,14 @@ def detail_for_record(
     window = page.locator(f"{DIALOG}:visible")
     if window.count() or target.count() != 1:
         return None
+    labels = target.locator(
+        f":scope .journal458-record-service:visible"
+        f":not(:scope {RECORD} .journal458-record-service)"
+    )
+    if not labels.count():
+        return None
     try:
-        target.locator(".journal458-record-service").click(
-            timeout=min(timeout(), 5_000)
-        )
+        labels.first.click(timeout=min(timeout(), 5_000))
         window.wait_for(state="visible", timeout=min(timeout(), 5_000))
     except PlaywrightTimeout:
         return None
