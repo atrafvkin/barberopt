@@ -3,13 +3,18 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import Path
+from secrets import token_urlsafe
 from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 from test_inventory_operations import (
     API,
     HEADERS,
@@ -23,19 +28,24 @@ from test_inventory_operations import client as client  # noqa: PLC0414 (pytest 
 from test_inventory_operations import scenario as scenario  # noqa: PLC0414 (pytest fixture)
 
 from barberopt.auth.models import Account, Role
+from barberopt.bootstrap import DEMO_ACCOUNTS, bootstrap_demo
 from barberopt.config import Settings
+from barberopt.db import create_database_engine
 from barberopt.errors import APIError
 from barberopt.inventory.camouflage_stock import (
     plan_camouflage_consumption,
     post_camouflage_consumption,
 )
+from barberopt.inventory.configuration import ensure_default_locations
 from barberopt.inventory.ledger import OpeningAmount, post_opening
 from barberopt.inventory.models import (
     InventoryBranchSettings,
+    InventoryCategory,
     InventoryOperation,
     InventoryProduct,
 )
 from barberopt.main import create_app
+from barberopt.organizations.models import Branch
 
 CAMOUFLAGE = API + "/camouflage"
 
@@ -573,3 +583,151 @@ def test_sale_price_snapshots_and_legacy_idempotency(
     )
     stock = volume(client, branch, product)
     assert (stock["closed_packages"], stock["remaining_ml"]) == (3, 0)
+
+
+def test_upgrade_preserves_0007_sale_and_physical_counts(
+    bare_postgres_url, monkeypatch
+):
+    monkeypatch.setenv("BARBEROPT_DATABASE_URL", bare_postgres_url)
+    migration = Config(Path(__file__).resolve().parents[1] / "alembic.ini")
+    command.upgrade(migration, "0007_inventory")
+    engine = create_database_engine(bare_postgres_url)
+    product_id, operation_id = uuid4(), uuid4()
+    password = token_urlsafe(24)
+    try:
+        with Session(engine) as session, session.begin():
+            org = bootstrap_demo(session, password)
+            branch = session.scalar(
+                select(Branch).where(
+                    Branch.organization_id == org.id, Branch.code == "demo-1"
+                )
+            )
+            master = session.scalar(
+                select(Account).where(
+                    Account.organization_id == org.id, Account.role == Role.MASTER
+                )
+            )
+            category = InventoryCategory(
+                organization_id=org.id, name="старый ассортимент"
+            )
+            session.add(category)
+            session.flush()
+            closed, common = ensure_default_locations(
+                session, organization_id=org.id, branch_id=branch.id
+            )
+            closed_id, common_id = closed.id, common.id
+            payload = json.dumps(
+                {
+                    "kind": "sale",
+                    "branch_id": str(branch.id),
+                    "product_id": str(product_id),
+                    "quantity": 1,
+                    "comment": None,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            params = {
+                "product": product_id,
+                "org": org.id,
+                "category": category.id,
+                "branch": branch.id,
+                "common": common_id,
+                "closed": closed_id,
+                "actor": master.id,
+                "employee": master.employee_id,
+                "operation": operation_id,
+                "digest": sha256(payload.encode()).hexdigest(),
+            }
+            session.execute(
+                text("""
+                INSERT INTO inventory_products
+                    (id, organization_id, category_id, name, normalized_name, stock_unit, purpose)
+                VALUES (:product, :org, :category, 'старый товар', 'старый товар', 'туба', 'both')
+            """),
+                params,
+            )
+            session.execute(
+                text("""
+                INSERT INTO inventory_operations
+                    (id, organization_id, kind, actor_account_id, actor_employee_id,
+                     seller_employee_id, seller_branch_id, idempotency_key, request_digest)
+                VALUES (:operation, :org, 'sale', :actor, :employee, :employee,
+                        :branch, 'legacy-db-sale', :digest)
+            """),
+                params,
+            )
+            session.execute(
+                text("""
+                INSERT INTO inventory_movements
+                    (operation_id, position, organization_id, branch_id, location_id, product_id,
+                     quantity_delta, part, quantity_before, quantity_after)
+                VALUES (:operation, 1, :org, :branch, :closed, :product, -1, 'sale', 5, 4)
+            """),
+                params,
+            )
+            session.execute(
+                text("""
+                INSERT INTO inventory_balances
+                    (organization_id, branch_id, location_id, product_id, quantity, version)
+                VALUES (:org, :branch, :closed, :product, 4, 2),
+                       (:org, :branch, :common, :product, 2, 1)
+            """),
+                params,
+            )
+
+        command.upgrade(migration, "head")
+        with engine.connect() as connection:
+            current = connection.execute(
+                text("""
+                SELECT location_id, quantity, version FROM inventory_balances WHERE product_id = :product
+            """),
+                {"product": product_id},
+            )
+            assert {
+                row.location_id: (row.quantity, row.version) for row in current
+            } == {
+                closed_id: (4, 2),
+                common_id: (2, 1),
+            }
+            assert (
+                connection.scalar(
+                    text("SELECT count(*) FROM inventory_camouflage_packages")
+                )
+                == 0
+            )
+            assert (
+                connection.scalar(
+                    text("SELECT count(*) FROM inventory_camouflage_volume_events")
+                )
+                == 0
+            )
+            assert connection.execute(
+                text("""
+                SELECT camouflage_system, retail_price_kopecks FROM inventory_products WHERE id = :product
+            """),
+                {"product": product_id},
+            ).one() == (None, None)
+    finally:
+        engine.dispose()
+
+    settings = Settings(database_url=bare_postgres_url, environment="local")
+    with TestClient(create_app(settings)) as client:
+        authenticated = send(
+            client,
+            "/api/v1/auth/login",
+            {"email": DEMO_ACCOUNTS[Role.MASTER], "password": password},
+        )
+        assert authenticated.status_code == 200
+        sale = json.loads(payload)
+        for previous in (sale, {**sale, "actual_sale_total_kopecks": None}):
+            replay = post(
+                client, previous, {"preview_token": "0" * 64}, key="legacy-db-sale"
+            )
+            assert replay.status_code == 200, replay.json()
+            result = replay.json()
+            assert result["id"] == str(operation_id)
+            assert result["suggested_unit_price_kopecks"] is None
+            assert result["actual_sale_total_kopecks"] is None
+            assert result["movements"][0]["quantity_after"] == 4
