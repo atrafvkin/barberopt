@@ -8,13 +8,16 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
+    field_validator,
     model_validator,
 )
 
 from barberopt.inventory.models import (
+    MAX_CONTAINER_CAPACITY_ML,
     MAX_PURCHASE_FACTOR,
     MAX_QUANTITY,
     MAX_RECENT_MINUTES,
+    MAX_RETAIL_PRICE_KOPECKS,
     normalize_label,
 )
 
@@ -23,6 +26,16 @@ type LocationKind = Literal["closed", "common", "chair"]
 type ArchiveFilter = Literal["active", "archived", "all"]
 type CatalogSort = Literal["name", "-name", "created", "-created"]
 type AdminCapability = Literal["receipt", "move", "transfer", "count"]
+type CamouflageSystem = Literal["american_crew", "kondor"]
+type CamouflageComponent = Literal["dye", "developer"]
+
+CATALOG_SOURCE_ATTRIBUTE = "catalog_import_source"
+CAMOUFLAGE_FIELDS = (
+    "camouflage_system",
+    "camouflage_component",
+    "container_capacity_ml",
+)
+MANAGED_PRODUCT_FIELDS = {"retail_price_kopecks", *CAMOUFLAGE_FIELDS}
 
 
 def _validate_text(value: str) -> str:
@@ -79,17 +92,41 @@ class ProductCreate(InventoryInput):
     manufacturer_sku: Label | None = None
     barcode: Barcode | None = None
     manufacturer_url: HttpUrl | None = None
+    retail_price_kopecks: (
+        Annotated[int, Field(strict=True, ge=0, le=MAX_RETAIL_PRICE_KOPECKS)] | None
+    ) = None
+    camouflage_system: CamouflageSystem | None = None
+    camouflage_component: CamouflageComponent | None = None
+    container_capacity_ml: (
+        Annotated[int, Field(strict=True, ge=1, le=MAX_CONTAINER_CAPACITY_ML)] | None
+    ) = None
     duplicate_confirmation: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = (
         None
     )
 
+    @field_validator("attributes")
+    @classmethod
+    def reject_import_source(cls, value: dict[str, str]) -> dict[str, str]:
+        if CATALOG_SOURCE_ATTRIBUTE in value:
+            raise ValueError("reserved product attribute")
+        return value
+
     @model_validator(mode="after")
-    def validate_purchase_units(self) -> "ProductCreate":
+    def validate_units(self) -> "ProductCreate":
         if self.purchase_factor != 1 and (
             self.purchase_unit is None
             or normalize_label(self.purchase_unit) == normalize_label(self.stock_unit)
         ):
             raise ValueError("conversion requires a distinct purchase unit")
+        supplied = self.model_fields_set.intersection(CAMOUFLAGE_FIELDS)
+        if supplied and (
+            len(supplied) != len(CAMOUFLAGE_FIELDS)
+            or sum(getattr(self, name) is not None for name in CAMOUFLAGE_FIELDS)
+            not in {0, 3}
+        ):
+            raise ValueError(
+                "camouflage system, component and capacity must be set together"
+            )
         return self
 
 
@@ -141,9 +178,26 @@ class ProductView(BaseModel):
     manufacturer_sku: str | None
     barcode: str | None
     manufacturer_url: str | None
+    retail_price_kopecks: int | None
+    retail_price_updated_at: datetime | None
+    retail_price_import_source: str | None
+    camouflage_system: CamouflageSystem | None
+    camouflage_component: CamouflageComponent | None
+    container_capacity_ml: int | None
     archived_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("attributes", mode="before")
+    @classmethod
+    def public_attributes(
+        cls, value: dict[str, str | list[str]]
+    ) -> dict[str, str | list[str]]:
+        return {
+            key: entry
+            for key, entry in value.items()
+            if key != CATALOG_SOURCE_ATTRIBUTE
+        }
 
 
 class ProductPage(BaseModel):

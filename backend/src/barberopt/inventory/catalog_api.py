@@ -11,6 +11,7 @@ from barberopt.errors import APIError
 from barberopt.inventory import catalog, configuration
 from barberopt.inventory.access import lock_inventory, require_branch, require_catalog
 from barberopt.inventory.catalog_schemas import (
+    MANAGED_PRODUCT_FIELDS,
     AdminGrantsInput,
     AdminGrantsView,
     ArchiveFilter,
@@ -159,6 +160,8 @@ def create_product(
 ) -> ProductView:
     lock_inventory(session, account.organization_id)
     require_catalog(session, account, action="create_product")
+    if account.role != Role.OWNER and MANAGED_PRODUCT_FIELDS & payload.model_fields_set:
+        raise APIError(403, "inventory_forbidden", "недостаточно складских полномочий")
     item = catalog.create_product(
         session, organization_id=account.organization_id, product=payload
     )

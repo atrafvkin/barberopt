@@ -24,14 +24,20 @@ from barberopt.inventory.catalog_import import (
     CatalogRow,
     ProductData,
     apply_catalog,
+    load_prepared_catalog,
     local_database_url,
     plan_workbook,
 )
 from barberopt.organizations.models import Branch, Organization
+from barberopt.staff.models import Employee, EmployeeBranch
 
 DEMO_ORGANIZATION_ID = UUID("5f0cc635-20b4-5261-a642-c82df38248c5")
 DEMO_SLUG = "barberopt-inventory-demo"
 DEMO_OWNER_LOGIN = "inventory-owner@barberopt.test"
+CATALOG_DEMO_ORGANIZATION_ID = UUID("200c51a7-6ed0-50e8-a3aa-13a3d8ad0a58")
+CATALOG_DEMO_SLUG = "barberopt-inventory-catalog-demo"
+CATALOG_DEMO_OWNER_LOGIN = "inventory-catalog-owner@barberopt.test"
+CATALOG_DEMO_MASTER_LOGIN = "inventory-catalog-master@barberopt.test"
 DEMO_OPENING_KEY = "inventory-demo-opening-v1"
 BRANCH_CODES = ("S1", "S2", "S3")
 OPENING_STOCK = 5
@@ -89,6 +95,7 @@ def bootstrap_inventory_demo(
     password: str,
     chairs_per_branch: int,
     catalog: tuple[CatalogRow, ...],
+    source_sha256: str | None = None,
 ) -> dict[str, int | str]:
     from barberopt.inventory.configuration import (
         create_location,
@@ -103,9 +110,14 @@ def bootstrap_inventory_demo(
         raise CatalogError("invalid_chair_count")
     validate_new_password(password)
 
+    organization_id, slug, owner_login = (
+        (CATALOG_DEMO_ORGANIZATION_ID, CATALOG_DEMO_SLUG, CATALOG_DEMO_OWNER_LOGIN)
+        if source_sha256 is not None
+        else (DEMO_ORGANIZATION_ID, DEMO_SLUG, DEMO_OWNER_LOGIN)
+    )
     statement = insert(Organization).values(
-        id=DEMO_ORGANIZATION_ID,
-        slug=DEMO_SLUG,
+        id=organization_id,
+        slug=slug,
         name="Складское демо БАРБЕРОПТ",
         timezone="Europe/Moscow",
     )
@@ -113,12 +125,12 @@ def bootstrap_inventory_demo(
         statement.on_conflict_do_nothing().returning(Organization.id)
     )
     if created is None:
-        organization = session.get(Organization, DEMO_ORGANIZATION_ID)
-        if organization is None or organization.slug != DEMO_SLUG:
+        organization = session.get(Organization, organization_id)
+        if organization is None or organization.slug != slug:
             raise CatalogError("demo_scope_conflict")
         opening = session.scalar(
             select(InventoryOperation.id).where(
-                InventoryOperation.organization_id == DEMO_ORGANIZATION_ID,
+                InventoryOperation.organization_id == organization_id,
                 InventoryOperation.idempotency_key == DEMO_OPENING_KEY,
                 InventoryOperation.kind == "opening",
             )
@@ -129,12 +141,15 @@ def bootstrap_inventory_demo(
             "state": "already_seeded",
             "organization_id": str(organization.id),
             "opening_rows": 0,
+            "prices_applied": 0,
         }
     ready = tuple(row for row in catalog if row.ready)
     if not ready:
         raise CatalogError("no_confirmed_demo_products")
 
-    actions = apply_catalog(session, organization_id=created, rows=ready)
+    actions = apply_catalog(
+        session, organization_id=created, rows=ready, source_sha256=source_sha256
+    )
     if actions["created"] != len(ready):
         raise CatalogError("invalid_demo_catalog")
     products = tuple(
@@ -146,7 +161,7 @@ def bootstrap_inventory_demo(
     )
     owner = Account(
         organization_id=created,
-        email=DEMO_OWNER_LOGIN,
+        email=owner_login,
         role=Role.OWNER,
         password_hash=password_hasher.hash(password),
     )
@@ -156,6 +171,25 @@ def bootstrap_inventory_demo(
     ]
     session.add_all([owner, *branches])
     session.flush()
+    if source_sha256 is not None:
+        employee = Employee(organization_id=created, name="Мастер складского демо")
+        session.add(employee)
+        session.flush()
+        session.add(
+            Account(
+                organization_id=created,
+                email=CATALOG_DEMO_MASTER_LOGIN,
+                role=Role.MASTER,
+                employee_id=employee.id,
+                password_hash=password_hasher.hash(password),
+            )
+        )
+        session.add_all(
+            EmployeeBranch(
+                organization_id=created, branch_id=branch.id, employee_id=employee.id
+            )
+            for branch in branches
+        )
 
     amounts = []
     for branch in branches:
@@ -192,6 +226,7 @@ def bootstrap_inventory_demo(
                     location_id=location.id, product_id=product.id, quantity=quantity
                 )
                 for location, quantity in locations
+                if product.camouflage_system is None or location.kind != "chair"
             )
 
     post_opening(
@@ -207,6 +242,7 @@ def bootstrap_inventory_demo(
         "branches": len(branches),
         "products": len(products),
         "opening_rows": len(amounts),
+        "prices_applied": actions["prices_applied"],
     }
 
 
@@ -214,7 +250,7 @@ def _password(use_stdin: bool) -> str:
     if use_stdin:
         password = sys.stdin.readline(258).rstrip("\r\n")
     elif sys.stdin.isatty():
-        password = getpass("пароль владельца складского демо: ")
+        password = getpass("пароль аккаунтов складского демо: ")
     else:
         raise CatalogError("demo_password_input_required")
     try:
@@ -232,18 +268,21 @@ def main() -> int:
         "--chairs-per-branch", type=int, default=2, choices=range(1, MAX_CHAIRS + 1)
     )
     parser.add_argument("--password-stdin", action="store_true")
-    parser.add_argument("--workbook", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--workbook", type=Path)
+    source.add_argument("--prepared-catalog", type=Path)
     parser.add_argument("--mapping", type=Path)
     args = parser.parse_args()
     if args.mapping is not None and args.workbook is None:
         parser.error("--mapping используется вместе с --workbook")
     try:
         url = local_database_url(Settings())
-        catalog = (
-            plan_workbook(args.workbook, args.mapping).ready
-            if args.workbook is not None
-            else synthetic_catalog()
-        )
+        plan = None
+        if args.workbook is not None:
+            plan = plan_workbook(args.workbook, args.mapping)
+        elif args.prepared_catalog is not None:
+            plan = load_prepared_catalog(args.prepared_catalog)
+        catalog = synthetic_catalog() if plan is None else plan.ready
         password = _password(args.password_stdin)
         engine = create_database_engine(url)
         try:
@@ -254,6 +293,7 @@ def main() -> int:
                     password=password,
                     chairs_per_branch=args.chairs_per_branch,
                     catalog=catalog,
+                    source_sha256=None if plan is None else plan.source_sha256,
                 )
         finally:
             engine.dispose()

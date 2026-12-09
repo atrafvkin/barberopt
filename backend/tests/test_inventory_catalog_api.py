@@ -17,6 +17,7 @@ from barberopt.config import Settings
 from barberopt.db import create_database_engine
 from barberopt.errors import APIError
 from barberopt.inventory.access import require_branch
+from barberopt.inventory.ledger import OpeningAmount, post_opening
 from barberopt.inventory.models import (
     InventoryAdminGrant,
     InventoryBalance,
@@ -122,6 +123,127 @@ def add_product(client: TestClient, body: dict) -> str:
     response = client.post(f"{API}/products", json=body)
     assert response.status_code == 201
     return response.json()["id"]
+
+
+def test_price_and_camouflage_fields_use_existing_catalog_authorization(
+    client, scenario
+):
+    login(client, scenario, Role.OWNER)
+    category_id = add_category(client)
+    tagged = {
+        "camouflage_system": "american_crew",
+        "camouflage_component": "dye",
+        "container_capacity_ml": 40,
+    }
+    special = sample(category_id, **tagged, retail_price_kopecks=0)
+
+    login(client, scenario, Role.ADMIN)
+    assert client.post(f"{API}/products", json=special).status_code == 403
+    unpriced = add_product(client, sample(category_id, name="Обычный учебный товар"))
+    assert (
+        client.get(f"{API}/products/{unpriced}").json()["retail_price_kopecks"] is None
+    )
+
+    login(client, scenario, Role.OWNER)
+    for fields in (
+        {"retail_price_kopecks": 1.25},
+        {"retail_price_kopecks": -1},
+        {"camouflage_system": "american_crew"},
+        {"attributes": {"catalog_import_source": "synthetic"}},
+        {"retail_price_import_source": "synthetic"},
+    ):
+        assert (
+            client.post(
+                f"{API}/products", json=sample(category_id, **fields)
+            ).status_code
+            == 422
+        )
+    saved = client.post(f"{API}/products", json=special)
+    assert saved.status_code == 201
+    item = saved.json()
+    assert item["retail_price_kopecks"] == 0
+    assert item["retail_price_updated_at"] is not None
+    assert item["retail_price_import_source"] is None
+    identifier = item["id"]
+
+    legacy_put = client.put(f"{API}/products/{identifier}", json=sample(category_id))
+    assert legacy_put.status_code == 200
+    current = legacy_put.json()
+    assert {key: current[key] for key in tagged} == tagged
+    assert current["retail_price_kopecks"] == 0
+    assert current["retail_price_updated_at"] == item["retail_price_updated_at"]
+    cleared = client.put(
+        f"{API}/products/{identifier}",
+        json=sample(category_id, retail_price_kopecks=None),
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["retail_price_kopecks"] is None
+    assert cleared.json()["retail_price_updated_at"] != item["retail_price_updated_at"]
+
+
+def test_product_camouflage_activation_preserves_history_and_protects_chairs(
+    client, scenario, session_factory
+):
+    login(client, scenario, Role.OWNER)
+    category_id = add_category(client)
+    eligible = sample(category_id, name="Прежний товар на складе", stock_unit="туба")
+    in_chair = sample(category_id, name="Прежний товар в кресле", stock_unit="туба")
+    eligible_id = add_product(client, eligible)
+    chair_product_id = add_product(client, in_chair)
+    branch_locations = defaults(client, scenario.first)
+    chair = client.post(
+        f"{API}/branches/{scenario.first}/locations",
+        json={"name": "Учебное кресло", "kind": "chair"},
+    )
+    assert chair.status_code == 201
+    with session_factory.begin() as session:
+        owner = session.get(Account, scenario.owner_id)
+        amounts = [
+            OpeningAmount(
+                location_id=UUID(branch_locations["closed"]),
+                product_id=UUID(eligible_id),
+                quantity=5,
+            ),
+            OpeningAmount(
+                location_id=UUID(branch_locations["common"]),
+                product_id=UUID(eligible_id),
+                quantity=1,
+            ),
+            OpeningAmount(
+                location_id=UUID(chair.json()["id"]),
+                product_id=UUID(chair_product_id),
+                quantity=1,
+            ),
+        ]
+        post_opening(
+            session,
+            owner,
+            key="catalog-before-volume",
+            amounts=amounts,
+            reason="Учебный остаток",
+        )
+    tagged = {
+        "camouflage_system": "american_crew",
+        "camouflage_component": "dye",
+        "container_capacity_ml": 40,
+    }
+    locked_chair = client.put(
+        f"{API}/products/{chair_product_id}", json={**in_chair, **tagged}
+    )
+    assert locked_chair.status_code == 409
+    assert locked_chair.json()["error"]["code"] == "camouflage_stock_at_chair"
+    activated = client.put(f"{API}/products/{eligible_id}", json={**eligible, **tagged})
+    assert activated.status_code == 200
+    assert activated.json()["container_capacity_ml"] == 40
+    changed = client.put(
+        f"{API}/products/{eligible_id}",
+        json={**eligible, **tagged, "container_capacity_ml": 60},
+    )
+    assert changed.status_code == 409
+    assert changed.json()["error"]["code"] == "camouflage_product_locked"
+    with session_factory() as session:
+        assert sorted(session.scalars(select(InventoryBalance.quantity))) == [1, 1, 5]
+        assert session.scalar(select(func.count()).select_from(InventoryMovement)) == 3
 
 
 def defaults(client: TestClient, branch_id: UUID) -> dict:

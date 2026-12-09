@@ -1,25 +1,35 @@
 import json
+from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
+from secrets import token_urlsafe
 
 import pytest
 from openpyxl import Workbook
 from sqlalchemy import func, select
 
+from barberopt.auth.models import Account, Role
+from barberopt.auth.security import password_hasher
 from barberopt.config import Settings
 from barberopt.inventory import catalog_import
+from barberopt.inventory.catalog import create_category, create_product, update_product
 from barberopt.inventory.catalog_import import (
     CatalogError,
     apply_catalog,
+    load_prepared_catalog,
     local_database_url,
     plan_workbook,
     save_plan,
 )
+from barberopt.inventory.catalog_schemas import ProductCreate
+from barberopt.inventory.configuration import ensure_default_locations
+from barberopt.inventory.ledger import OpeningAmount, post_opening
 from barberopt.inventory.models import (
     InventoryBalance,
     InventoryOperation,
     InventoryProduct,
 )
-from barberopt.organizations.models import Organization
+from barberopt.organizations.models import Branch, Organization
 
 HEADERS = {
     "B": "Категория",
@@ -29,7 +39,7 @@ HEADERS = {
     "F": "Описание",
     "G": "Характеристики",
     "H": "Фасовка",
-    "I": "Цена",
+    "I": "Цена, ₽",
     "J": "Остаток",
     "K": "Комментарий",
     "L": "Артикул производителя",
@@ -72,7 +82,7 @@ def template(path: Path, plan, decisions: list[dict[str, object]]) -> Path:
     return path
 
 
-def test_prepares_units_and_identifiers_without_copying_finance_or_notes(tmp_path):
+def test_prepares_units_and_identifiers_without_copying_other_prices_or_notes(tmp_path):
     workbook = source(
         tmp_path / "synthetic.xlsx",
         [
@@ -96,11 +106,11 @@ def test_prepares_units_and_identifiers_without_copying_finance_or_notes(tmp_pat
                 "H": "500 мл",
             },
             {"E": "Учебные перчатки размер M", "H": "коробка 100 шт."},
-            {"E": "Учебные перчатки размер L", "H": "100 шт."},
+            {"E": "Учебные перчатки размер L", "H": "50–100 шт."},
         ],
     )
     plan = plan_workbook(workbook)
-    assert plan.counts() == {"rows": 4, "ready": 0, "review": 4, "excluded": 0}
+    assert plan.counts() == {"rows": 4, "ready": 3, "review": 1, "excluded": 0}
     dye, activator, gloves, unclear = plan.rows
     assert (
         dye.product.stock_unit,
@@ -109,10 +119,17 @@ def test_prepares_units_and_identifiers_without_copying_finance_or_notes(tmp_pat
     ) == ("туба", "коробка", 3)
     assert dye.product.packaging == "40 мл"
     assert dye.product.variant == "2/3"
+    assert (dye.product.camouflage_system, dye.product.container_capacity_ml) == (
+        "american_crew",
+        40,
+    )
+    assert dye.product.retail_price_kopecks is None
+    assert dye.warnings == ("retail_price_unit_unconfirmed",)
     assert dye.product.barcode == "4006381333931"
     assert dye.product.manufacturer_url == "https://example.test/items/demo"
     assert activator.product.stock_unit == "флакон"
     assert activator.product.purchase_factor == 1
+    assert activator.product.camouflage_component == "developer"
     assert gloves.product.stock_unit == "коробка"
     assert gloves.product.purchase_factor == 1
     assert gloves.product.variant == "M"
@@ -128,6 +145,94 @@ def test_prepares_units_and_identifiers_without_copying_finance_or_notes(tmp_pat
     assert "synthetic-private-note" not in checked
     assert "служебная запись" not in checked
     assert "876543" not in checked and "987654" not in checked
+    save_plan(plan, saved.parent)
+    parsed = load_prepared_catalog(saved)
+    assert parsed.source_sha256 == plan.source_sha256
+    assert parsed.ready == tuple(replace(row, warnings=()) for row in plan.ready)
+
+
+def test_imports_only_exact_catalog_prices_and_verified_product_groups(tmp_path):
+    workbook = source(
+        tmp_path / "synthetic.xlsx",
+        [
+            {
+                "B": "Уход за волосами",
+                "E": "Учебный шампунь",
+                "H": "250 мл",
+                "I": Decimal("12.34"),
+            },
+            {
+                "B": "Уход за волосами",
+                "E": "Учебный шампунь",
+                "H": "канистра 5 л",
+                "I": 0,
+                "F": "Для профессионального применения",
+            },
+            {
+                "B": "Уход за волосами",
+                "E": "Учебный кондиционер",
+                "H": "100 мл",
+                "K": "875.60",
+            },
+            {
+                "B": "Уход за волосами",
+                "E": "Формула",
+                "H": "флакон 100 мл",
+                "I": "=5+1",
+            },
+            {
+                "B": "Уход за волосами",
+                "E": "Лишние знаки",
+                "H": "флакон 100 мл",
+                "I": Decimal("0.001"),
+            },
+            {
+                "B": "Уход за волосами",
+                "E": "Цена текстом",
+                "H": "флакон 100 мл",
+                "I": "123.45",
+            },
+            {"B": "Учебный текстиль", "E": "Полотенце", "H": "100 × 35 см"},
+            {"B": "Одноразовые расходники", "E": "Салфетки", "H": "100 шт."},
+            {
+                "B": "Окрашивание",
+                "C": "KONDOR",
+                "D": "Fast Shade - 2",
+                "E": "Краситель № 2",
+                "H": "60 мл",
+            },
+            {
+                "B": "Окрашивание",
+                "C": "KONDOR",
+                "D": "Fast Shade - 3",
+                "E": "Краситель № 3",
+                "H": "60 мл",
+            },
+        ],
+    )
+    plan = plan_workbook(workbook)
+    assert plan.price_counts() == {"prices_prepared": 2, "prices_ready": 2}
+    assert [row.product.retail_price_kopecks for row in plan.rows] == [
+        1234,
+        0,
+        *[None] * 8,
+    ]
+    assert [row.retail_price_cell for row in plan.rows[:3]] == ["I8", "I9", None]
+    assert [row.warnings for row in plan.rows[3:6]] == [("invalid_retail_price",)] * 3
+    assert [row.product.stock_unit for row in plan.rows[:3]] == [
+        "флакон",
+        "канистра",
+        "флакон",
+    ]
+    assert [row.product.purpose for row in plan.rows[:3]] == ["sale", "both", "sale"]
+    assert [row.product.stock_unit for row in plan.rows[6:]] == [
+        "штука",
+        "упаковка",
+        "туба",
+        "туба",
+    ]
+    assert [row.product.variant for row in plan.rows[-2:]] == ["2", "3"]
+    assert all(row.ready for row in plan.rows)
 
 
 def test_duplicate_candidates_and_mapping_are_bound_to_source_and_row(tmp_path):
@@ -174,7 +279,7 @@ def test_formula_and_small_package_pieces_require_review(tmp_path):
     )
     plan = plan_workbook(workbook)
     assert "invalid_source_cell" in plan.rows[0].review
-    assert "packaging_required" in plan.rows[2].review
+    assert "stock_unit_required" in plan.rows[2].review
     approved = template(
         tmp_path / "reviewed.json",
         plan,
@@ -273,13 +378,13 @@ def test_import_twice_preserves_identity_and_creates_no_stock(
         organization_id = org.id
         assert apply_catalog(
             session, organization_id=organization_id, rows=admitted.rows
-        ) == {"created": 2, "unchanged": 0, "database_review": 0}
+        ) == {"created": 2, "unchanged": 0, "database_review": 0, "prices_applied": 0}
 
     with session_factory.begin() as session:
         before = set(session.scalars(select(InventoryProduct.id)))
         assert apply_catalog(
             session, organization_id=organization_id, rows=admitted.rows
-        ) == {"created": 0, "unchanged": 2, "database_review": 0}
+        ) == {"created": 0, "unchanged": 2, "database_review": 0, "prices_applied": 0}
         assert set(session.scalars(select(InventoryProduct.id))) == before
         for model in (InventoryBalance, InventoryOperation):
             assert session.scalar(select(func.count()).select_from(model)) == 0
@@ -298,3 +403,120 @@ def test_missing_variant_is_a_duplicate_candidate_without_confusing_distinct_var
     )
     plan = plan_workbook(workbook)
     assert [row.duplicate_rows for row in plan.rows] == [(10,), (10,), (8, 9)]
+
+
+def test_price_import_preserves_legacy_inventory_and_subsequent_manual_edits(
+    tmp_path, session_factory
+):
+    workbook = source(
+        tmp_path / "synthetic.xlsx",
+        [
+            {
+                "B": "Уход за волосами",
+                "E": "Учебный шампунь",
+                "H": "флакон 100 мл",
+                "I": Decimal("12.34"),
+            }
+        ],
+    )
+    plan = plan_workbook(workbook)
+    with session_factory.begin() as session:
+        org = Organization(slug="catalog-legacy", name="Учебная организация")
+        session.add(org)
+        session.flush()
+        category = create_category(
+            session, organization_id=org.id, name="Уход за волосами"
+        )
+        owner = Account(
+            organization_id=org.id,
+            email="legacy-catalog-owner@barberopt.test",
+            role=Role.OWNER,
+            password_hash=password_hasher.hash(token_urlsafe(27)),
+        )
+        branch = Branch(organization_id=org.id, code="U1", name="Учебный филиал")
+        session.add_all((owner, branch))
+        session.flush()
+        closed, _ = ensure_default_locations(
+            session, organization_id=org.id, branch_id=branch.id
+        )
+        previous = create_product(
+            session,
+            organization_id=org.id,
+            product=ProductCreate(
+                category_id=category.id,
+                name="Учебный шампунь",
+                stock_unit="флакон",
+                purpose="both",
+                packaging="флакон 100 мл",
+            ),
+        )
+        post_opening(
+            session,
+            owner,
+            key="import-legacy-stock",
+            amounts=[
+                OpeningAmount(location_id=closed.id, product_id=previous.id, quantity=7)
+            ],
+            reason="Учебный остаток",
+        )
+        org_id, product_id, category_id = org.id, previous.id, category.id
+
+    def apply():
+        with session_factory.begin() as session:
+            return apply_catalog(
+                session,
+                organization_id=org_id,
+                rows=plan.rows,
+                source_sha256=plan.source_sha256,
+            )
+
+    assert apply() == {
+        "created": 0,
+        "unchanged": 1,
+        "database_review": 0,
+        "prices_applied": 1,
+    }
+    with session_factory.begin() as session:
+        item = session.get(InventoryProduct, product_id)
+        assert item.purpose == "both"
+        assert item.retail_price_kopecks == 1234
+        origin = item.retail_price_import_source
+        assert origin == f"xlsx:Каталог!I8:{plan.source_sha256}"
+        initial = item.retail_price_updated_at
+        item = update_product(
+            session,
+            organization_id=org_id,
+            product_id=product_id,
+            product=ProductCreate(
+                category_id=category_id,
+                name="Учебное переименование без идентификатора",
+                stock_unit="флакон",
+                purpose="work",
+                packaging="флакон 100 мл",
+                retail_price_kopecks=None,
+                attributes={"учебная правка": "сохранена"},
+            ),
+        )
+        edited = item.retail_price_updated_at
+        assert edited > initial
+
+    assert apply() == {
+        "created": 0,
+        "unchanged": 1,
+        "database_review": 0,
+        "prices_applied": 0,
+    }
+    with session_factory() as session:
+        item = session.get(InventoryProduct, product_id)
+        assert (item.name, item.purpose) == (
+            "Учебное переименование без идентификатора",
+            "work",
+        )
+        assert item.retail_price_import_source == origin
+        assert (
+            item.retail_price_updated_at == edited and item.retail_price_kopecks is None
+        )
+        assert item.attributes["учебная правка"] == "сохранена"
+        assert session.scalar(select(InventoryBalance.quantity)) == 7
+        assert session.scalar(select(func.count()).select_from(InventoryOperation)) == 1
+        assert session.scalar(select(func.count()).select_from(InventoryProduct)) == 1

@@ -121,7 +121,7 @@ class InventoryProduct(Timestamped, Base):
     brand: Mapped[str | None] = mapped_column(String(160))
     normalized_brand: Mapped[str | None] = mapped_column(Text)
     description: Mapped[str | None] = mapped_column(String(1000))
-    attributes: Mapped[dict[str, str]] = mapped_column(
+    attributes: Mapped[dict[str, str | list[str]]] = mapped_column(
         JSONB, default=dict, server_default=text("'{}'::jsonb")
     )
     packaging: Mapped[str | None] = mapped_column(String(120))

@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session
 from barberopt.errors import APIError
 from barberopt.inventory.access import lock_inventory
 from barberopt.inventory.catalog_schemas import (
+    CAMOUFLAGE_FIELDS,
+    CATALOG_SOURCE_ATTRIBUTE,
     ArchiveFilter,
     CatalogSort,
     DuplicateCandidate,
@@ -282,16 +284,84 @@ def _confirm_possible_duplicates(
         )
 
 
+def record_initial_retail_price(
+    item: InventoryProduct, *, price: int | None, source: str | None
+) -> bool:
+    if price is None or item.retail_price_updated_at is not None:
+        return False
+    item.retail_price_kopecks = price
+    item.retail_price_updated_at = datetime.now(UTC)
+    item.retail_price_import_source = source
+    return True
+
+
 def create_product(
-    session: Session, *, organization_id: UUID, product: ProductCreate
+    session: Session,
+    *,
+    organization_id: UUID,
+    product: ProductCreate,
+    catalog_source: str | None = None,
+    price_source: str | None = None,
 ) -> InventoryProduct:
     lock_inventory(session, organization_id)
     _category(session, organization_id, product.category_id, active=True)
     _confirm_possible_duplicates(session, organization_id, product)
-    item = InventoryProduct(organization_id=organization_id, **_product_values(product))
+    values = _product_values(product)
+    price = values.pop("retail_price_kopecks")
+    if catalog_source is not None:
+        values["attributes"][CATALOG_SOURCE_ATTRIBUTE] = [catalog_source]
+    item = InventoryProduct(organization_id=organization_id, **values)
+    record_initial_retail_price(item, price=price, source=price_source)
+    if price is None and "retail_price_kopecks" in product.model_fields_set:
+        item.retail_price_updated_at = datetime.now(UTC)
     session.add(item)
     session.flush()
     return item
+
+
+def _has_movement(session: Session, item: InventoryProduct) -> bool:
+    return bool(
+        session.scalar(
+            select(
+                exists().where(
+                    InventoryMovement.organization_id == item.organization_id,
+                    InventoryMovement.product_id == item.id,
+                )
+            )
+        )
+    )
+
+
+def _check_camouflage_change(
+    session: Session, item: InventoryProduct, product: ProductCreate
+) -> None:
+    if not any(
+        getattr(item, name) != getattr(product, name) for name in CAMOUFLAGE_FIELDS
+    ):
+        return
+    if item.camouflage_system is not None and _has_movement(session, item):
+        raise APIError(
+            409,
+            "camouflage_product_locked",
+            "систему, компонент и объём нельзя изменить после складских движений",
+        )
+    if product.camouflage_system is not None and session.scalar(
+        select(
+            exists().where(
+                InventoryBalance.organization_id == item.organization_id,
+                InventoryBalance.product_id == item.id,
+                InventoryBalance.quantity > 0,
+                InventoryBalance.location_id == InventoryLocation.id,
+                InventoryLocation.organization_id == item.organization_id,
+                InventoryLocation.kind == "chair",
+            )
+        )
+    ):
+        raise APIError(
+            409,
+            "camouflage_stock_at_chair",
+            "перед настройкой учтите остаток этого товара вне кресел",
+        )
 
 
 def update_product(
@@ -310,14 +380,7 @@ def update_product(
                 )
             )
         )
-        or session.scalar(
-            select(
-                exists().where(
-                    InventoryMovement.organization_id == organization_id,
-                    InventoryMovement.product_id == item.id,
-                )
-            )
-        )
+        or _has_movement(session, item)
     ):
         raise APIError(
             409,
@@ -343,10 +406,24 @@ def update_product(
         raise APIError(409, "product_in_use", "товар ещё числится в работе")
     _category(session, organization_id, product.category_id, active=True)
     values = _product_values(product)
+    price = values.pop("retail_price_kopecks")
+    if "camouflage_system" in product.model_fields_set:
+        _check_camouflage_change(session, item, product)
+    else:
+        for field in CAMOUFLAGE_FIELDS:
+            values.pop(field)
     if any(getattr(item, column) != values[column] for column in _CORRELATION_FIELDS):
         _confirm_possible_duplicates(
             session, organization_id, product, exclude_id=item.id
         )
+    origin = item.attributes.get(CATALOG_SOURCE_ATTRIBUTE)
+    if origin is not None:
+        values["attributes"][CATALOG_SOURCE_ATTRIBUTE] = origin
+    if "retail_price_kopecks" in product.model_fields_set and (
+        price != item.retail_price_kopecks or item.retail_price_updated_at is None
+    ):
+        item.retail_price_kopecks = price
+        item.retail_price_updated_at = datetime.now(UTC)
     for key, value in values.items():
         setattr(item, key, value)
     session.flush()
