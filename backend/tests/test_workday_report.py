@@ -4,11 +4,6 @@ from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
 import pytest
-from barberopt.scheduling.workday_models import (
-    Workday,
-    WorkdayCorrection,
-    WorkdayViolation,
-)
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
@@ -34,6 +29,11 @@ from barberopt.integrations.dikidi_data.sync import (
 from barberopt.main import create_app
 from barberopt.organizations.models import Branch
 from barberopt.scheduling.report_models import WorkdayReportVersion
+from barberopt.scheduling.workday_models import (
+    Workday,
+    WorkdayCorrection,
+    WorkdayViolation,
+)
 from barberopt.staff.models import Employee, EmployeeBranch
 
 WORKDAYS = "/api/v1/workdays"
