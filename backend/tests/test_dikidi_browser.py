@@ -454,6 +454,30 @@ def test_multiple_service_labels_open_one_verified_journal_card(local_page):
     assert [line.external_id for line in visit.services] == ["501", "502"]
 
 
+def test_hidden_or_nested_service_labels_do_not_create_a_visit(local_page):
+    html = (
+        JOURNAL_HTML
+        + """
+    <script>
+      const card = document.querySelector('.journal458-record[data-record-id="301"]');
+      const wrapper = card.cloneNode(false);
+      wrapper.dataset.recordId = '398';
+      const placeholder = document.createElement('span');
+      placeholder.className = 'journal458-record-service';
+      placeholder.style.visibility = 'hidden';
+      placeholder.textContent = 'скрытая метка';
+      card.before(wrapper);
+      wrapper.append(placeholder, card);
+    </script>
+    """
+    )
+    local_page.set_content(html)
+    result = read.visits(local_page, "91", DAY, DAY, lambda: 3_000)
+    assert [row.external_id for row in result.rows] == ["301", "302"]
+    assert result.evidence[0].listed_count == 2
+    assert result.rows[0].services_complete is True
+
+
 def test_journal_arrival_proves_neither_work_nor_payment(local_page):
     selected = JOURNAL_HTML.replace(
         '<button data-client-status-id="1">Пришёл</button>',
@@ -671,7 +695,9 @@ def test_empty_journal_requires_visible_day_and_empty_message(local_page):
     assert result.evidence[0].cancellations_covered is False
 
 
-@pytest.mark.parametrize("mode", ["append", "stale", "other_project"])
+@pytest.mark.parametrize(
+    "mode", ["append", "stale", "other_project", "foreign_table", "missing_label"]
+)
 def test_catalogue_expands_only_confirmed_rows_of_the_selected_project(
     local_page, mode
 ):
@@ -692,7 +718,21 @@ def test_catalogue_expands_only_confirmed_rows_of_the_selected_project(
               const newService = original.cloneNode(true);
               newService.id = '502';
               newService.querySelector('a').textContent = 'тестовый камуфляж';
-              more.before(duplicate, newService);
+              if (MODE === 'missing_label') original.querySelector('a').textContent = '';
+              if (MODE === 'foreign_table') {
+                const ownAdditional = original.cloneNode(true);
+                ownAdditional.id = '503';
+                more.before(ownAdditional);
+                const foreign = document.createElement('table');
+                foreign.className = 'company-services-table';
+                foreign.dataset.company = '92';
+                foreign.createTBody().append(newService);
+                original.closest('table').after(foreign);
+              } else if (MODE === 'missing_label') {
+                more.before(newService);
+              } else {
+                more.before(duplicate, newService);
+              }
             }
             more.remove();
           }, 120);

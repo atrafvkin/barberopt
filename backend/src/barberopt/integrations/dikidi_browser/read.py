@@ -66,8 +66,7 @@ STAFF_OPTIONS = (
 )
 SCHEDULE_MONTH = ".sch_months--val"
 SCHEDULE_ROW = ".sch_sheet--row"
-CATALOGUE_ROWS = ".company-services-table tbody tr[id]:visible"
-CATALOGUE_MORE = ".company-services-table tr.more"
+CATALOGUE_MORE = ".company-services-table:visible tr.more"
 CATALOGUE_MAX_EXPANSIONS = 4
 CATALOGUE_MORE_LABEL = re.compile(
     r"^\s*(?:(?:показать|загрузить)\s+)?ещ[её](?:\s+услуги)?\s*$", re.IGNORECASE
@@ -88,23 +87,54 @@ STAFF_JS = r"""rows => rows.map(row => {
     };
 })"""
 
-SERVICE_JS = r"""rows => rows.map(row => ({
-    id: /^\d+$/.test(row.id) ? row.id : null,
-    name: row.querySelector("td.value a")?.innerText.trim(),
-    category: row.querySelector("td.category")?.innerText.trim() || null,
-    price: row.querySelector("td.prices")?.innerText.trim() || null,
-}))"""
-
-CATALOGUE_GROWTH_JS = r"""({count, expectedUrl}) => {
+CATALOGUE_SNAPSHOT_JS = r"""({expectedUrl, expectedCaption, previousIds}) => {
     const here = new URL(location.href);
     const expected = new URL(expectedUrl);
     const project = here.searchParams.getAll('company');
     if (here.origin !== expected.origin || here.pathname !== expected.pathname ||
-        project.length !== 1 || project[0] !== expected.searchParams.get('company')) return false;
-    const table = document.querySelector('.company-services-table');
-    if (!table || table.closest('[aria-busy="true"]')) return false;
-    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
-    return [...table.querySelectorAll('tbody tr[id]')].filter(visible).length > count;
+        project.length !== 1 || project[0] !== expected.searchParams.get('company')) return null;
+    const visible = el => el && el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+    const text = el => visible(el) ? el.innerText.trim().replace(/\s+/g, ' ') : null;
+    const inScope = el => {
+        for (let node = el; node; node = node.parentElement) {
+            for (const attr of ['data-company', 'data-company-id']) {
+                const key = node.getAttribute(attr);
+                if (key && key !== project[0]) return false;
+            }
+        }
+        return true;
+    };
+    const tables = [...document.querySelectorAll('.company-services-table')].filter(visible);
+    if (tables.length !== 1) return null;
+    const table = tables[0];
+    if (!inScope(table) || table.closest('[aria-busy="true"]')) return null;
+    const caption = [...document.querySelectorAll('.company-name')].filter(visible).map(text);
+    if (expectedCaption?.length && JSON.stringify(caption) !== JSON.stringify(expectedCaption)) return null;
+
+    const entries = [...table.querySelectorAll('tbody tr[id]')]
+        .filter(row => visible(row) && row.closest('table') === table);
+    if (!entries.every(inScope)) return null;
+    const rows = entries.map(row => ({
+        id: /^[1-9]\d{0,15}$/.test(row.id) ? row.id : null,
+        name: text(row.querySelector('td.value a')),
+        category: text(row.querySelector('td.category')),
+        price: text(row.querySelector('td.prices')),
+    }));
+    const seen = new Map();
+    const conflicts = new Set();
+    for (const row of rows) {
+        if (!row.id || !row.name || row.name.length > 200) continue;
+        const fields = JSON.stringify([row.name, row.category, row.price]);
+        if (seen.has(row.id) && seen.get(row.id) !== fields) conflicts.add(row.id);
+        seen.set(row.id, fields);
+    }
+    const ids = [...seen.keys()].filter(id => !conflicts.has(id));
+    if (previousIds && (ids.length <= previousIds.length || previousIds.some(id => !ids.includes(id)))) return null;
+    const container = table.closest('.company-services') || table;
+    const empty = !rows.length && [...container.querySelectorAll('td,p,span,div')].some(el =>
+        el.childElementCount === 0 && /^(нет услуг|услуги не найдены)[.!]?$/i.test(text(el) || ''));
+    return {rows, ids, caption, empty, hasMore: Boolean(table.querySelector('tr.more')),
+        hasPagination: Boolean(container.querySelector('.pagination'))};
 }"""
 
 STAFF_SELECTION_JS = r"""() =>
@@ -164,14 +194,18 @@ SCHEDULE_ROWS_JS = r"""() => {
     };
 }"""
 
-CARD_JS = r"""cards => cards.map(card => ({
-    id: card.getAttribute("data-record-id"),
-    employee: card.getAttribute("data-item-id"),
-    columnEmployee: card.closest(".journal458-item[data-item-id]")?.getAttribute("data-item-id"),
-    startsAt: card.getAttribute("data-date"),
-    duration: card.getAttribute("data-duration"),
-    hasService: Boolean(card.querySelector(".journal458-record-service")),
-}))"""
+CARD_JS = r"""cards => {
+    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+    return cards.map(card => ({
+        id: card.getAttribute('data-record-id'),
+        employee: card.getAttribute('data-item-id'),
+        columnEmployee: card.closest('.journal458-item[data-item-id]')?.getAttribute('data-item-id'),
+        startsAt: card.getAttribute('data-date'),
+        duration: card.getAttribute('data-duration'),
+        hasService: [...card.querySelectorAll('.journal458-record-service')]
+            .some(label => visible(label) && label.closest('.journal458-record') === card),
+    }));
+}"""
 
 JOURNAL_DATE_JS = r"""({date, day, month}) => {
     const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
@@ -187,8 +221,9 @@ JOURNAL_DATE_JS = r"""({date, day, month}) => {
         : dates.length === 1 ? dates[0] : null;
     if (active !== date) return false;
 
-    const cards = [...journal.querySelectorAll('.journal458-record:has(.journal458-record-service)')]
-        .filter(visible);
+    const cards = [...journal.querySelectorAll('.journal458-record')].filter(card =>
+        visible(card) && [...card.querySelectorAll('.journal458-record-service')]
+            .some(label => visible(label) && label.closest('.journal458-record') === card));
     return cards.every(card => card.getAttribute('data-date')?.slice(0, 10) === date);
 }"""
 
@@ -305,57 +340,41 @@ def employees(page: "Page") -> Section[EmployeeObservation]:
 def services(
     page: "Page", project_id: str, timeout: Callable[[], int]
 ) -> Section[ServiceObservation]:
-    if not matches_company(page.url, "services", project_id):
+    scope = {"expectedUrl": company_url("services", project_id)}
+    snapshot = page.evaluate(CATALOGUE_SNAPSHOT_JS, scope)
+    if snapshot is None:
         return Section("partial")
-    table = page.locator(".company-services-table:visible")
-    if table.count() != 1:
-        return Section("partial")
-    rows = page.locator(CATALOGUE_ROWS)
-    caption = page.locator(".company-name:visible")
-    expected_caption = caption.all_inner_texts()
-    expected_url = company_url("services", project_id)
-    extracted = rows.evaluate_all(SERVICE_JS)
-    reached_end = False
-    more = page.locator(CATALOGUE_MORE)
-    pagination = page.locator(".company-services .pagination")
-    for sequence in range(CATALOGUE_MAX_EXPANSIONS + 1):
-        if not more.count() and not pagination.count():
-            reached_end = table.count() == 1 and table.evaluate(
-                "node => !node.closest('[aria-busy=\"true\"]')",
-                timeout=timeout(),
-            )
-            break
-        if sequence == CATALOGUE_MAX_EXPANSIONS or not extracted:
+    scope["expectedCaption"] = snapshot["caption"]
+    for _ in range(CATALOGUE_MAX_EXPANSIONS):
+        if not snapshot["hasMore"] or not snapshot["ids"]:
             break
         control = page.locator(
             f"{CATALOGUE_MORE} :is(a, button, [role=button]):visible"
         ).filter(has_text=CATALOGUE_MORE_LABEL)
-        if control.count() != 1:
+        if control.count() != 1 or not matches_company(
+            page.url, "services", project_id
+        ):
             break
         try:
             control.click(timeout=min(timeout(), 5_000))
-            page.wait_for_function(
-                CATALOGUE_GROWTH_JS,
-                arg={"count": len(extracted), "expectedUrl": expected_url},
+            candidate = page.wait_for_function(
+                CATALOGUE_SNAPSHOT_JS,
+                arg={**scope, "previousIds": snapshot["ids"]},
                 timeout=min(timeout(), 5_000),
             )
+            try:
+                expanded = candidate.json_value()
+            finally:
+                candidate.dispose()
         except PlaywrightError:
             break
-        if not matches_company(page.url, "services", project_id):
-            break
-        if expected_caption and caption.all_inner_texts() != expected_caption:
-            break
-        expanded = rows.evaluate_all(SERVICE_JS)
-        before = {key for row in extracted if (key := identifier(row.get("id")))}
-        after = {key for row in expanded if (key := identifier(row.get("id")))}
-        if not before < after:
-            break
-        extracted = expanded
+        snapshot = expanded
 
+    reached_end = not snapshot["hasMore"] and not snapshot["hasPagination"]
     clean = {}
     conflicted = set()
     unrecognized = False
-    for row in extracted:
+    for row in snapshot["rows"]:
         service_id = identifier(row.get("id"))
         name = label(row.get("name"))
         if not service_id or not name:
@@ -368,10 +387,8 @@ def services(
             conflicted.add(service_id)
         clean[service_id] = service
     complete = reached_end and bool(clean) and not (unrecognized or conflicted)
-    if not extracted:
-        complete = reached_end and has_empty_message(
-            page, ".company-services", r"нет услуг|услуги не найдены"
-        )
+    if snapshot["empty"]:
+        complete = reached_end
     return Section(
         "complete" if complete else "partial",
         tuple(row for key, row in clean.items() if key not in conflicted),
