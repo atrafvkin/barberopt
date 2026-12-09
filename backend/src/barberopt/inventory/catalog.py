@@ -31,10 +31,18 @@ from barberopt.inventory.models import (
 )
 
 DUPLICATE_PREVIEW_LIMIT = 50
+_CORRELATION_FIELDS = {
+    "normalized_name": "name",
+    "normalized_brand": "brand",
+    "normalized_packaging": "packaging",
+    "normalized_variant": "variant",
+    "normalized_sku": "manufacturer_sku",
+    "normalized_barcode": "barcode",
+}
 
 
 def _category(
-    session: Session, organization_id: UUID, category_id: UUID
+    session: Session, organization_id: UUID, category_id: UUID, *, active: bool = False
 ) -> InventoryCategory:
     category = session.scalar(
         select(InventoryCategory).where(
@@ -44,6 +52,8 @@ def _category(
     )
     if category is None:
         raise APIError(404, "category_unavailable", "категория недоступна")
+    if active and category.archived_at is not None:
+        raise APIError(409, "category_archived", "категория в архиве")
     return category
 
 
@@ -103,9 +113,7 @@ def rename_category(
     session: Session, *, organization_id: UUID, category_id: UUID, name: str
 ) -> InventoryCategory:
     lock_inventory(session, organization_id)
-    category = _category(session, organization_id, category_id)
-    if category.archived_at is not None:
-        raise APIError(409, "category_archived", "категория в архиве")
+    category = _category(session, organization_id, category_id, active=True)
     _set_category_name(session, category, name)
     session.flush()
     return category
@@ -156,14 +164,7 @@ def _product_values(product: ProductCreate) -> dict:
         mode="json", exclude={"duplicate_confirmation", "category_id"}
     )
     values["category_id"] = product.category_id
-    values["normalized_name"] = normalize_label(product.name)
-    for column, attribute in (
-        ("normalized_brand", "brand"),
-        ("normalized_packaging", "packaging"),
-        ("normalized_variant", "variant"),
-        ("normalized_sku", "manufacturer_sku"),
-        ("normalized_barcode", "barcode"),
-    ):
+    for column, attribute in _CORRELATION_FIELDS.items():
         source = values[attribute]
         values[column] = normalize_label(source) if source is not None else None
     return values
@@ -263,15 +264,12 @@ def preview_duplicates(
     )
 
 
-def _confirm_product(
+def _confirm_possible_duplicates(
     session: Session,
     organization_id: UUID,
     product: ProductCreate,
     exclude_id: UUID | None = None,
 ) -> None:
-    category = _category(session, organization_id, product.category_id)
-    if category.archived_at is not None:
-        raise APIError(409, "category_archived", "категория в архиве")
     preview = preview_duplicates(
         session, organization_id=organization_id, product=product, exclude_id=exclude_id
     )
@@ -288,7 +286,8 @@ def create_product(
     session: Session, *, organization_id: UUID, product: ProductCreate
 ) -> InventoryProduct:
     lock_inventory(session, organization_id)
-    _confirm_product(session, organization_id, product)
+    _category(session, organization_id, product.category_id, active=True)
+    _confirm_possible_duplicates(session, organization_id, product)
     item = InventoryProduct(organization_id=organization_id, **_product_values(product))
     session.add(item)
     session.flush()
@@ -342,8 +341,13 @@ def update_product(
         )
     ):
         raise APIError(409, "product_in_use", "товар ещё числится в работе")
-    _confirm_product(session, organization_id, product, exclude_id=item.id)
-    for key, value in _product_values(product).items():
+    _category(session, organization_id, product.category_id, active=True)
+    values = _product_values(product)
+    if any(getattr(item, column) != values[column] for column in _CORRELATION_FIELDS):
+        _confirm_possible_duplicates(
+            session, organization_id, product, exclude_id=item.id
+        )
+    for key, value in values.items():
         setattr(item, key, value)
     session.flush()
     return item

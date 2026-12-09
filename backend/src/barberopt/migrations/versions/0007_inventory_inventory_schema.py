@@ -461,6 +461,21 @@ def upgrade() -> None:
         unique=False,
     )
     op.execute(
+        """CREATE FUNCTION inventory_reject_history_mutation() RETURNS trigger
+        LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+        BEGIN
+            RAISE EXCEPTION 'inventory history is append-only'
+                USING ERRCODE = 'check_violation';
+        END;
+        $$"""
+    )
+    for table in ("inventory_operations", "inventory_movements"):
+        op.execute(
+            f"""CREATE TRIGGER {table}_append_only
+            BEFORE UPDATE OR DELETE OR TRUNCATE ON {table}
+            FOR EACH STATEMENT EXECUTE FUNCTION inventory_reject_history_mutation()"""
+        )
+    op.execute(
         """INSERT INTO inventory_locations
             (id, organization_id, branch_id, kind, name, normalized_name)
         SELECT gen_random_uuid(), branches.organization_id, branches.id,
@@ -482,6 +497,7 @@ def downgrade() -> None:
     op.drop_index("ix_inventory_operation_seller", table_name="inventory_operations")
     op.drop_index("ix_inventory_operation_period", table_name="inventory_operations")
     op.drop_table("inventory_operations")
+    op.execute("DROP FUNCTION IF EXISTS inventory_reject_history_mutation()")
     op.drop_table("inventory_chair_preferences")
     op.drop_index("ix_inventory_balance_product", table_name="inventory_balances")
     op.drop_table("inventory_balances")
