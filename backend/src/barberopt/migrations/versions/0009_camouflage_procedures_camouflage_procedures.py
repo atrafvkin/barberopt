@@ -118,6 +118,8 @@ def upgrade() -> None:
         sa.Column("service_price_kopecks", sa.BigInteger(), nullable=True),
         sa.Column("reward_status", sa.String(length=14), nullable=False),
         sa.Column("reward_kopecks", sa.BigInteger(), nullable=True),
+        sa.Column("initial_dye_packages", sa.Integer(), nullable=False),
+        sa.Column("initial_developer_packages", sa.Integer(), nullable=False),
         sa.Column(
             "initial_shortages", postgresql.JSONB(astext_type=sa.Text()), nullable=False
         ),
@@ -126,11 +128,17 @@ def upgrade() -> None:
         sa.Column("dikidi_source_id", sa.Uuid(), nullable=True),
         sa.Column("dikidi_visit_id", sa.String(length=160), nullable=True),
         sa.Column("dikidi_service_id", sa.String(length=64), nullable=True),
+        sa.Column("dikidi_service_ordinal", sa.Integer(), nullable=True),
         sa.Column("dikidi_line_id", sa.Uuid(), nullable=True),
         sa.Column("dikidi_visit_revision", sa.Integer(), nullable=True),
         sa.CheckConstraint(
             "fixed_deduction_kopecks BETWEEN 0 AND 1000000000000 AND reward_rate_bps BETWEEN 0 AND 10000 AND (service_price_kopecks IS NULL OR service_price_kopecks BETWEEN 0 AND 1000000000000) AND ((reward_status = 'unknown_price' AND service_price_kopecks IS NULL AND reward_kopecks IS NULL) OR (reward_status = 'owner_decision' AND service_price_kopecks IS NOT NULL AND service_price_kopecks < fixed_deduction_kopecks AND reward_kopecks IS NULL) OR (reward_status = 'calculated' AND service_price_kopecks IS NOT NULL AND service_price_kopecks >= fixed_deduction_kopecks AND reward_kopecks IS NOT NULL AND reward_kopecks = ((service_price_kopecks - fixed_deduction_kopecks) * reward_rate_bps + 5000) / 10000))",
             name="ck_camouflage_procedure_reward",
+        ),
+        sa.CheckConstraint(
+            "initial_dye_packages BETWEEN 0 AND 2000 "
+            "AND initial_developer_packages BETWEEN 0 AND 2000",
+            name="ck_camouflage_procedure_initial_opening",
         ),
         sa.CheckConstraint(
             "jsonb_typeof(initial_shortages) = 'array'",
@@ -148,7 +156,15 @@ def upgrade() -> None:
             name="ck_camouflage_procedure_system",
         ),
         sa.CheckConstraint(
-            "(dikidi_connection_id IS NULL AND dikidi_project_id IS NULL AND dikidi_source_id IS NULL AND dikidi_service_id IS NULL AND dikidi_visit_id IS NULL AND dikidi_line_id IS NULL AND dikidi_visit_revision IS NULL) OR (dikidi_connection_id IS NOT NULL AND dikidi_project_id IS NOT NULL AND dikidi_source_id IS NOT NULL AND dikidi_service_id IS NOT NULL AND dikidi_visit_id IS NOT NULL AND dikidi_line_id IS NOT NULL AND dikidi_visit_revision IS NOT NULL AND dikidi_visit_revision > 0)",
+            "(dikidi_connection_id IS NULL AND dikidi_project_id IS NULL "
+            "AND dikidi_source_id IS NULL AND dikidi_service_id IS NULL "
+            "AND dikidi_service_ordinal IS NULL AND dikidi_visit_id IS NULL "
+            "AND dikidi_line_id IS NULL AND dikidi_visit_revision IS NULL) OR "
+            "(dikidi_connection_id IS NOT NULL AND dikidi_project_id IS NOT NULL "
+            "AND dikidi_source_id IS NOT NULL AND dikidi_service_id IS NOT NULL "
+            "AND dikidi_service_ordinal IS NOT NULL AND dikidi_service_ordinal BETWEEN 1 AND 50 "
+            "AND dikidi_visit_id IS NOT NULL AND dikidi_line_id IS NOT NULL "
+            "AND dikidi_visit_revision IS NOT NULL AND dikidi_visit_revision > 0)",
             name="ck_camouflage_procedure_dikidi_ref",
         ),
         sa.CheckConstraint(
@@ -201,7 +217,8 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "dikidi_source_id",
             "dikidi_visit_id",
-            "dikidi_line_id",
+            "dikidi_service_id",
+            "dikidi_service_ordinal",
             name="uq_camouflage_dikidi_occurrence",
         ),
         sa.UniqueConstraint(
