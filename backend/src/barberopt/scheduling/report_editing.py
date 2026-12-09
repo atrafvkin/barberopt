@@ -135,9 +135,10 @@ def _matches(
         and row.matched_line_id is None
         and (
             normalize_label(row.name) == normalize_label(observed.name)
+            # A different title or amount does not establish a separate haircut.
+            or row.category == observed.category == "haircut"
             or (
-                observed.category in {"haircut", "other"}
-                and row.category == observed.category
+                row.category == observed.category == "other"
                 and row.gross_kopecks is not None
                 and row.gross_kopecks == observed.performed_amount_kopecks
             )

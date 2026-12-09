@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid4
@@ -459,6 +459,84 @@ def test_manual_service_late_observation_requires_explicit_match_and_frozen_rate
         assert [
             row["version"] for row in admin.get(scenario.report + "/versions").json()
         ] == [2, 1]
+
+
+def test_fresh_dikidi_does_not_duplicate_manual_service_in_first_report(
+    app, scenario, session_factory
+):
+    with TestClient(app) as master:
+        login(master, scenario)
+        occurrence = str(uuid4())
+        edit = {
+            "services_complete": True,
+            "tips_kopecks": 0,
+            "manual_services": [
+                {
+                    "occurrence_id": occurrence,
+                    "client_id": str(uuid4()),
+                    "name": NAME,
+                    "quantity": 1,
+                    "category": "haircut",
+                    "gross_kopecks": 120_000,
+                }
+            ],
+        }
+        original = preview(master, scenario, edit)
+        assert original["snapshot"]["totals"]["earnings_kopecks"] == 54_000
+        assert count(session_factory, WorkdayReportVersion) == 0
+
+        connect(session_factory, scenario)
+        row = visit(scenario, "late-before-first-version", amount=130_000)
+        row = replace(
+            row,
+            services=(
+                replace(row.services[0], name="синтетическая стрижка ножницами"),
+            ),
+        )
+        observe(session_factory, scenario, (row,))
+        changed = master.post(
+            scenario.report + "/confirm", json=command(edit, original)
+        )
+        assert changed.status_code == 409
+        draft = preview(master, scenario, edit)
+        line = draft["source"]["visits"][0]["services"][0]
+        assert line["default_selected"] and line["category"] == "haircut"
+        assert line["name"] != NAME and line["performed_amount_kopecks"] == 130_000
+        assert [item["occurrence_id"] for item in draft["snapshot"]["services"]] == [
+            occurrence
+        ]
+        assert draft["possible_service_matches"] == [
+            {"source_line_id": line["id"], "manual_occurrence_ids": [occurrence]}
+        ]
+        assert draft["state"] == "review_required"
+        assert draft["snapshot"]["totals"]["known_earnings_kopecks"] == 54_000
+        assert draft["snapshot"]["totals"]["earnings_kopecks"] is None
+
+        duplicate = {
+            **edit,
+            "service_decisions": [{"line_id": line["id"], "action": "include"}],
+        }
+        assert (
+            master.post(scenario.report + "/preview", json=duplicate).status_code == 422
+        )
+        resolved = {
+            **edit,
+            "service_decisions": [
+                {
+                    "line_id": line["id"],
+                    "action": "match_manual",
+                    "target_id": occurrence,
+                }
+            ],
+        }
+        decision = preview(master, scenario, resolved)
+        saved = master.post(
+            scenario.report + "/confirm", json=command(resolved, decision)
+        )
+        assert saved.status_code == 200, saved.json()
+        assert saved.json()["version"] == 1
+        assert saved.json()["snapshot"]["totals"]["earnings_kopecks"] == 54_000
+        assert saved.json()["snapshot"]["services"][0]["matched_line_id"] == line["id"]
 
 
 def test_stale_source_update_and_unknown_actual_amount(app, scenario, session_factory):
