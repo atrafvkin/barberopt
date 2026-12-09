@@ -411,6 +411,20 @@ def test_review_supplements_and_shortage_resolution_keep_financial_history(
         )
 
         login(client, scenario)
+        native_preview = send(
+            client, INVENTORY + "/operations/preview", proposed["sale"]
+        )
+        native_replay = send(
+            client,
+            INVENTORY + "/operations",
+            {
+                "operation": proposed["sale"],
+                "key": report_shortage["key"],
+                "preview_token": native_preview["preview_token"],
+            },
+            status=409,
+        )
+        assert native_replay["error"]["code"] == "inventory_idempotency_conflict"
         resolution = f"{day}/sales/shortages/{pending['id']}"
         ready = send(client, resolution + "/preview")
         reconcile = {
