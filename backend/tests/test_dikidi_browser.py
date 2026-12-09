@@ -671,6 +671,51 @@ def test_empty_journal_requires_visible_day_and_empty_message(local_page):
     assert result.evidence[0].cancellations_covered is False
 
 
+@pytest.mark.parametrize("mode", ["append", "stale", "other_project"])
+def test_catalogue_expands_only_confirmed_rows_of_the_selected_project(
+    local_page, mode
+):
+    html = """
+      <header class="company-name">проверочная точка</header>
+      <div class="company-services"><table class="company-services-table"><tbody>
+        <tr id="501"><td class="value"><a>тестовая стрижка</a></td><td class="prices">200</td></tr>
+        <tr class="more"><td><button type="button">Показать ещё</button></td></tr>
+      </tbody></table></div>
+      <script>
+        const more = document.querySelector('.more');
+        more.querySelector('button').onclick = () => {
+          setTimeout(() => {
+            if (MODE === 'other_project') history.replaceState(null, '', '?company=92');
+            if (MODE !== 'stale') {
+              const original = document.querySelector('tr[id="501"]');
+              const duplicate = original.cloneNode(true);
+              const newService = original.cloneNode(true);
+              newService.id = '502';
+              newService.querySelector('a').textContent = 'тестовый камуфляж';
+              more.before(duplicate, newService);
+            }
+            more.remove();
+          }, 120);
+        };
+      </script>
+    """.replace("MODE", json.dumps(mode))
+    url = company_url("services", "91")
+    local_page.route(
+        url,
+        lambda route: route.fulfill(
+            status=200, content_type="text/html; charset=utf-8", body=html
+        ),
+    )
+    local_page.goto(url)
+    result = read.services(local_page, "91", lambda: 1_000)
+    if mode == "append":
+        assert result.state == "complete"
+        assert [row.external_id for row in result.rows] == ["501", "502"]
+    else:
+        assert result.state == "partial"
+        assert [row.external_id for row in result.rows] == ["501"]
+
+
 def test_collect_measured_returns_only_observed_fields(
     tmp_path, monkeypatch, browser_binary
 ):

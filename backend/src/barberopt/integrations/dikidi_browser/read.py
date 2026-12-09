@@ -11,6 +11,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from barberopt.integrations.dikidi_data.contracts import (
@@ -26,7 +27,7 @@ from barberopt.integrations.dikidi_data.contracts import (
     normalize_visit_status,
 )
 
-from .session import BrowserTemporaryError
+from .session import BrowserTemporaryError, company_url, matches_company
 
 if TYPE_CHECKING:
     from playwright.sync_api import Page
@@ -65,6 +66,12 @@ STAFF_OPTIONS = (
 )
 SCHEDULE_MONTH = ".sch_months--val"
 SCHEDULE_ROW = ".sch_sheet--row"
+CATALOGUE_ROWS = ".company-services-table tbody tr[id]:visible"
+CATALOGUE_MORE = ".company-services-table tr.more"
+CATALOGUE_MAX_EXPANSIONS = 4
+CATALOGUE_MORE_LABEL = re.compile(
+    r"^\s*(?:(?:показать|загрузить)\s+)?ещ[её](?:\s+услуги)?\s*$", re.IGNORECASE
+)
 JOURNAL = ".journal458[data-datetime]"
 RECORD = ".journal458-record"
 DIALOG = ".modal.journal-record"
@@ -87,6 +94,18 @@ SERVICE_JS = r"""rows => rows.map(row => ({
     category: row.querySelector("td.category")?.innerText.trim() || null,
     price: row.querySelector("td.prices")?.innerText.trim() || null,
 }))"""
+
+CATALOGUE_GROWTH_JS = r"""({count, expectedUrl}) => {
+    const here = new URL(location.href);
+    const expected = new URL(expectedUrl);
+    const project = here.searchParams.getAll('company');
+    if (here.origin !== expected.origin || here.pathname !== expected.pathname ||
+        project.length !== 1 || project[0] !== expected.searchParams.get('company')) return false;
+    const table = document.querySelector('.company-services-table');
+    if (!table || table.closest('[aria-busy="true"]')) return false;
+    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+    return [...table.querySelectorAll('tbody tr[id]')].filter(visible).length > count;
+}"""
 
 STAFF_SELECTION_JS = r"""() =>
     [...document.querySelectorAll('.sch_filter select option:checked')]
@@ -283,36 +302,79 @@ def employees(page: "Page") -> Section[EmployeeObservation]:
     )
 
 
-def services(page: "Page") -> Section[ServiceObservation]:
-    rows = page.locator(".company-services-table tbody tr[id]:visible")
+def services(
+    page: "Page", project_id: str, timeout: Callable[[], int]
+) -> Section[ServiceObservation]:
+    if not matches_company(page.url, "services", project_id):
+        return Section("partial")
+    table = page.locator(".company-services-table:visible")
+    if table.count() != 1:
+        return Section("partial")
+    rows = page.locator(CATALOGUE_ROWS)
+    caption = page.locator(".company-name:visible")
+    expected_caption = caption.all_inner_texts()
+    expected_url = company_url("services", project_id)
     extracted = rows.evaluate_all(SERVICE_JS)
-    clean = []
+    reached_end = False
+    more = page.locator(CATALOGUE_MORE)
+    pagination = page.locator(".company-services .pagination")
+    for sequence in range(CATALOGUE_MAX_EXPANSIONS + 1):
+        if not more.count() and not pagination.count():
+            reached_end = table.count() == 1 and table.evaluate(
+                "node => !node.closest('[aria-busy=\"true\"]')",
+                timeout=timeout(),
+            )
+            break
+        if sequence == CATALOGUE_MAX_EXPANSIONS or not extracted:
+            break
+        control = page.locator(
+            f"{CATALOGUE_MORE} :is(a, button, [role=button]):visible"
+        ).filter(has_text=CATALOGUE_MORE_LABEL)
+        if control.count() != 1:
+            break
+        try:
+            control.click(timeout=min(timeout(), 5_000))
+            page.wait_for_function(
+                CATALOGUE_GROWTH_JS,
+                arg={"count": len(extracted), "expectedUrl": expected_url},
+                timeout=min(timeout(), 5_000),
+            )
+        except PlaywrightError:
+            break
+        if not matches_company(page.url, "services", project_id):
+            break
+        if expected_caption and caption.all_inner_texts() != expected_caption:
+            break
+        expanded = rows.evaluate_all(SERVICE_JS)
+        before = {key for row in extracted if (key := identifier(row.get("id")))}
+        after = {key for row in expanded if (key := identifier(row.get("id")))}
+        if not before < after:
+            break
+        extracted = expanded
+
+    clean = {}
+    conflicted = set()
+    unrecognized = False
     for row in extracted:
         service_id = identifier(row.get("id"))
         name = label(row.get("name"))
-        if service_id and name:
-            clean.append(
-                ServiceObservation(
-                    service_id,
-                    name,
-                    label(row["category"]),
-                    money(row["price"]),
-                )
-            )
-    identities = {row.external_id for row in clean}
-    complete = (
-        bool(clean)
-        and len(identities) == len(clean) == len(extracted)
-        and not page.locator(".company-services-table tr.more:visible").count()
-        and not page.locator(".company-services .pagination:visible").count()
-    )
+        if not service_id or not name:
+            unrecognized = True
+            continue
+        service = ServiceObservation(
+            service_id, name, label(row["category"]), money(row["price"])
+        )
+        if service_id in clean and clean[service_id] != service:
+            conflicted.add(service_id)
+        clean[service_id] = service
+    complete = reached_end and bool(clean) and not (unrecognized or conflicted)
     if not extracted:
-        complete = has_empty_message(
+        complete = reached_end and has_empty_message(
             page, ".company-services", r"нет услуг|услуги не найдены"
         )
     return Section(
         "complete" if complete else "partial",
-        tuple(clean) if len(identities) == len(clean) else (),
+        tuple(row for key, row in clean.items() if key not in conflicted),
     )
 
 

@@ -142,7 +142,7 @@ def collect_measured(
             if section == "employees":
                 values[section] = read.employees(page)
             elif section == "services":
-                values[section] = read.services(page)
+                values[section] = read.services(page, project_id, timeout)
             elif section == "schedule":
                 values[section] = read.schedule(
                     page, start_date, end_date, timeout, max_employees=max_employees
