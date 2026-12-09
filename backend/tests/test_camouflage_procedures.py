@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 from threading import Barrier
@@ -214,13 +214,14 @@ def preview(client, procedure):
     return response.json()
 
 
-def confirm(client, procedure, token, *, performed=True):
+def confirm(client, procedure, token, *, performed=True, received=True):
     return client.post(
         API + "/procedures/confirm",
         json={
             "procedure": procedure,
             "preview_token": token,
             "actually_performed": performed,
+            "physical_receipt_confirmed": received,
         },
     )
 
@@ -270,6 +271,13 @@ def test_head_combined_open_and_second_partial_package(app, scenario, session_fa
         )
         plan = preview(client, head)
         assert plan["can_post"] is True
+        assert records(session_factory) == (0, 0, 1)
+        unreceived = confirm(client, head, plan["preview_token"], received=False)
+        assert unreceived.status_code == 422
+        assert (
+            unreceived.json()["error"]["code"]
+            == "camouflage_receipt_confirmation_required"
+        )
         assert records(session_factory) == (0, 0, 1)
         result = confirm(client, head, plan["preview_token"])
         assert result.status_code == 200, result.json()
@@ -373,6 +381,7 @@ def test_shortage_keeps_fact_and_reconciliation_preserves_version(
         assert master.post(url, json=rule_input(ml=60, rate=5_000)).status_code == 403
         updated = owner.post(url, json=rule_input(ml=60, rate=5_000)).json()
         assert updated["version"] == 2
+        assert owner.post(url, json=rule_input(ml=60, rate=5_000)).json() == updated
         assert [row["version"] for row in owner.get(url).json()] == [2, 1]
         assert preview(master, draft(scenario, kind="head"))["rule"]["dye_ml"] == 60
 
@@ -399,9 +408,17 @@ def test_shortage_keeps_fact_and_reconciliation_preserves_version(
         assert current["reward"] == waiting["reward"]
         command = {
             "opening": opening,
+            "physical_receipt_confirmed": True,
             "preview_token": current["preview_token"],
             "reason": "физическое получение подтверждено",
         }
+        assert (
+            owner.post(
+                link, json={**command, "physical_receipt_confirmed": False}
+            ).status_code
+            == 422
+        )
+        assert records(session_factory) == (1, 0, 1)
         settled = owner.post(link, json=command)
         assert settled.status_code == 200, settled.json()
         row = settled.json()
@@ -449,6 +466,14 @@ def test_current_rule_change_makes_confirmation_preview_stale(
         extra = preview(master, draft(scenario, system="kondor", kind="head"))
         shortage = {item["product_id"]: item for item in extra["shortages"]}
         assert shortage[str(scenario.dye60)]["available_ml"] == 45
+
+        # 0.5 kopecks is rounded up and validated by the persisted result constraint.
+        paid = draft(scenario, system="kondor", price=30_001)
+        response = confirm(
+            master, paid, preview(master, paid)["preview_token"], received=False
+        )
+        assert response.status_code == 200
+        assert response.json()["reward"]["reward_kopecks"] == 1
 
 
 def test_concurrent_masters_serialize_stock_and_same_fact(
@@ -558,13 +583,13 @@ def _observe_visits(session_factory, seed):
                 observation=snapshot,
             )
             assert applied.status in {"success", "partial"}
-        return connection.id, other.id, service.external_id
+        return connection.id, other.id, service.external_id, snapshot
 
 
 def test_dikidi_occurrences_are_separate_and_only_explicitly_confirmed(
     app, scenario, session_factory
 ):
-    connection, other, service = _observe_visits(session_factory, scenario)
+    connection, other, service, snapshot = _observe_visits(session_factory, scenario)
     assert records(session_factory) == (0, 0, 1)
     with TestClient(app) as master, TestClient(app) as owner:
         login(master, scenario)
@@ -658,6 +683,30 @@ def test_dikidi_occurrences_are_separate_and_only_explicitly_confirmed(
         assert saved.json()["dikidi"]["external_visit_id"] == ref["external_visit_id"]
         assert records(session_factory) == (2, 2, 3)
 
+        cancelled = replace(
+            snapshot,
+            captured_at=snapshot.captured_at + timedelta(seconds=1),
+            visits=replace(
+                snapshot.visits,
+                rows=tuple(
+                    replace(visit, status="cancelled")
+                    if visit.external_id == "arrived-visit"
+                    else visit
+                    for visit in snapshot.visits.rows
+                ),
+            ),
+        )
+        with session_factory.begin() as session:
+            applied = apply_observation(
+                session,
+                organization_id=scenario.organization_id,
+                branch_id=scenario.branch,
+                observation=cancelled,
+            )
+            assert applied.status in {"success", "partial"}
+        assert records(session_factory) == (2, 2, 3)
+        assert confirm(master, request, "0" * 64).json() == first.json()
+
 
 def test_roles_and_product_scope(app, scenario, session_factory):
     with (
@@ -713,8 +762,17 @@ def test_roles_and_product_scope(app, scenario, session_factory):
             master.post(url, json={**body, "service_price_kopecks": 999.5}).status_code
             == 422
         )
-        saved = confirm(master, body, preview(master, body)["preview_token"]).json()
+        assert records(session_factory) == (0, 0, 1)
+        low_price = {**body, "service_price_kopecks": 49_999}
+        saved = confirm(
+            master, low_price, preview(master, low_price)["preview_token"]
+        ).json()
         assert saved["status"] == "reconciliation_required"
+        assert saved["reward"] == {
+            "status": "owner_decision",
+            "service_price_kopecks": 49_999,
+            "reward_kopecks": None,
+        }
         assert outsider.get(API + f"/procedures/{saved['id']}").status_code == 404
         assert outsider.get(API + "/procedures").json() == []
         assert (

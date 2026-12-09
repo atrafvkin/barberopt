@@ -252,6 +252,15 @@ def _shade(session: Session, organization_id: UUID, product_id: UUID) -> str:
     return product.variant or product.name
 
 
+def _require_physical_receipt(opening: PhysicalOpening, confirmed: bool) -> None:
+    if (opening.dye_packages or opening.developer_packages) and not confirmed:
+        raise APIError(
+            422,
+            "camouflage_receipt_confirmation_required",
+            "подтвердите физическое получение новых упаковок",
+        )
+
+
 def confirm_procedure(
     session: Session, account: Account, request: ProcedureConfirmation
 ) -> ProcedureView:
@@ -261,8 +270,9 @@ def confirm_procedure(
             "camouflage_confirmation_required",
             "подтвердите фактически выполненную процедуру",
         )
-    lock_inventory(session, account.organization_id)
     procedure = request.procedure
+    _require_physical_receipt(procedure.opening, request.physical_receipt_confirmed)
+    lock_inventory(session, account.organization_id)
     employee_id = _confirmation_employee(session, account, procedure.branch_id)
     digest = _digest(procedure.model_dump(mode="json"))
     existing = _existing_confirmation(
@@ -489,6 +499,7 @@ def reconcile_procedure(
     procedure_id: UUID,
     request: ReconciliationConfirmation,
 ) -> ProcedureView:
+    _require_physical_receipt(request.opening, request.physical_receipt_confirmed)
     lock_inventory(session, account.organization_id)
     row = _get(session, account, procedure_id)
     existing = _posting(session, row)

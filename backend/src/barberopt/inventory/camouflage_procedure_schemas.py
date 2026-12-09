@@ -138,11 +138,13 @@ class ProcedureConfirmation(InputModel):
     actually_performed: Annotated[
         StrictBool, Field(description="подтверждение самим мастером")
     ]
+    physical_receipt_confirmed: StrictBool = False
     preview_token: PreviewToken
 
 
 class ReconciliationConfirmation(InputModel):
     opening: PhysicalOpening = Field(default_factory=PhysicalOpening)
+    physical_receipt_confirmed: StrictBool = False
     preview_token: PreviewToken
     reason: Comment
 
