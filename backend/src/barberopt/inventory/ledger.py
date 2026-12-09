@@ -194,6 +194,15 @@ def _receipt_factor(product: InventoryProduct, unit: str) -> int:
     )
 
 
+def _require_regular_work(product: InventoryProduct) -> None:
+    if product.camouflage_system is not None:
+        raise APIError(
+            409,
+            "camouflage_volume_required",
+            "для этого материала нужна операция объёмного учёта камуфляжа",
+        )
+
+
 def _counts(
     scope: Scope, lines: Sequence[CountLine | OpeningAmount], *, opening: bool
 ) -> list[Intent]:
@@ -208,6 +217,8 @@ def _counts(
             quantity, expected_version = line.actual_quantity, line.expected_version
         if type(quantity) is not int or not 0 <= quantity <= MAX_QUANTITY:
             raise APIError(422, "inventory_invalid_quantity", "проверьте количество")
+        if place.kind != "closed" and (not opening or quantity != 0):
+            _require_regular_work(product)
         intent = Intent(
             place,
             product,
@@ -245,6 +256,7 @@ def _plan(
             )
             warehouse = scope.warehouse(operation.branch_id)
             product = scope.product(operation.product_id, "work")
+            _require_regular_work(product)
             issue = [
                 Intent(warehouse, product, "issue_out", -operation.quantity),
                 Intent(place, product, "issue_in", operation.quantity),
@@ -257,6 +269,7 @@ def _plan(
                 operation.location_id, branch_id=operation.branch_id, work=True
             )
             product = scope.product(operation.product_id)
+            _require_regular_work(product)
             return [Intent(place, product, "consume", -operation.quantity)]
         case Move():
             origin = scope.place(
@@ -270,6 +283,7 @@ def _plan(
             if origin.id == destination.id:
                 raise APIError(422, "inventory_same_location", "выберите разные места")
             product = scope.product(operation.product_id)
+            _require_regular_work(product)
             return [
                 Intent(origin, product, "move_out", -operation.quantity),
                 Intent(destination, product, "move_in", operation.quantity),
@@ -488,6 +502,14 @@ def _json(value: object) -> bytes:
     ).encode()
 
 
+def _operation_digest(operation: OperationInput) -> str:
+    payload = operation.model_dump(mode="json")
+    if isinstance(operation, Sale) and operation.actual_sale_total_kopecks is None:
+        # Keep retry keys compatible with sales already recorded by migration 0007.
+        payload.pop("actual_sale_total_kopecks")
+    return sha256(_json(payload)).hexdigest()
+
+
 def _snapshot_version(
     account: Account,
     request_digest: str,
@@ -495,6 +517,8 @@ def _snapshot_version(
     balances: dict[BalanceKey, InventoryBalance],
     last: MovementEvent | None,
     window: int | None,
+    *,
+    suggested_unit_price: int | None = None,
 ) -> str:
     authoritative_state = [
         (
@@ -522,6 +546,8 @@ def _snapshot_version(
         (last.operation_id, last.position) if last is not None else None,
         window,
     )
+    if suggested_unit_price is not None:
+        state = (*state, suggested_unit_price)
     return sha256(_json(state)).hexdigest()
 
 
@@ -533,13 +559,22 @@ def preview_operation(
     balances = _balances(session, account.organization_id, intents)
     movements = _simulate(intents, balances)
     last, window = _recent_context(session, account.organization_id, intents)
-    request_digest = sha256(_json(operation.model_dump(mode="json"))).hexdigest()
+    price = (
+        intents[0].product.retail_price_kopecks if isinstance(operation, Sale) else None
+    )
     return OperationPreview(
         preview_token=_snapshot_version(
-            account, request_digest, intents, balances, last, window
+            account,
+            _operation_digest(operation),
+            intents,
+            balances,
+            last,
+            window,
+            suggested_unit_price=price,
         ),
         movements=movements,
         recent_restock=_warning(last, window),
+        suggested_unit_price_kopecks=price,
     )
 
 
@@ -586,6 +621,8 @@ def _record(
     movements: Sequence[MovementView],
     balances: dict[BalanceKey, InventoryBalance],
     seller_branch_id: UUID | None = None,
+    suggested_unit_price_kopecks: int | None = None,
+    actual_sale_total_kopecks: int | None = None,
 ) -> InventoryOperation:
     operation = InventoryOperation(
         organization_id=account.organization_id,
@@ -596,6 +633,8 @@ def _record(
         if seller_branch_id is not None
         else None,
         seller_branch_id=seller_branch_id,
+        suggested_unit_price_kopecks=suggested_unit_price_kopecks,
+        actual_sale_total_kopecks=actual_sale_total_kopecks,
         idempotency_key=key,
         request_digest=request_digest,
         reason=reason,
@@ -651,6 +690,8 @@ def operation_view(
         actor_employee_id=operation.actor_employee_id,
         seller_employee_id=operation.seller_employee_id,
         seller_branch_id=operation.seller_branch_id,
+        suggested_unit_price_kopecks=operation.suggested_unit_price_kopecks,
+        actual_sale_total_kopecks=operation.actual_sale_total_kopecks,
         occurred_at=operation.occurred_at,
         reason=operation.reason if complete else None,
         comment=operation.comment if complete else None,
@@ -677,15 +718,24 @@ def post_operation(
 ) -> InventoryOperation:
     lock_inventory(session, account.organization_id)
     operation = command.operation
-    request_digest = sha256(_json(operation.model_dump(mode="json"))).hexdigest()
+    request_digest = _operation_digest(operation)
     existing = _replay(session, account, command.key, request_digest)
     if existing is not None:
         return existing
     intents = _plan(session, account, operation)
     balances = _balances(session, account.organization_id, intents)
     last, window = _recent_context(session, account.organization_id, intents)
+    price = (
+        intents[0].product.retail_price_kopecks if isinstance(operation, Sale) else None
+    )
     expected = _snapshot_version(
-        account, request_digest, intents, balances, last, window
+        account,
+        request_digest,
+        intents,
+        balances,
+        last,
+        window,
+        suggested_unit_price=price,
     )
     if not compare_digest(command.preview_token, expected):
         raise APIError(409, "inventory_stale_preview", "обновите предпросмотр")
@@ -706,6 +756,10 @@ def post_operation(
         movements=_simulate(intents, balances),
         balances=balances,
         seller_branch_id=operation.branch_id if isinstance(operation, Sale) else None,
+        suggested_unit_price_kopecks=price,
+        actual_sale_total_kopecks=operation.actual_sale_total_kopecks
+        if isinstance(operation, Sale)
+        else None,
     )
 
 

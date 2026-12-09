@@ -4,7 +4,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from barberopt.inventory.models import MAX_QUANTITY, normalize_label
+from barberopt.inventory.models import (
+    MAX_QUANTITY,
+    MAX_RETAIL_PRICE_KOPECKS,
+    normalize_label,
+)
 
 # Amounts are bounded by the PostgreSQL ledger schema. Pydantic strict validation rejects booleans,
 # strings and integral-looking floating-point values in the API.
@@ -80,6 +84,9 @@ class Sale(InputModel):
     branch_id: UUID
     product_id: UUID
     quantity: Quantity
+    actual_sale_total_kopecks: (
+        Annotated[int, Field(strict=True, ge=0, le=MAX_RETAIL_PRICE_KOPECKS)] | None
+    ) = None
     comment: Comment | None = None
 
 
@@ -114,6 +121,11 @@ OperationKind = Literal[
     "sale",
     "count",
     "opening",
+    "camouflage_open",
+    "camouflage_consume",
+    "camouflage_correct",
+    "camouflage_report",
+    "camouflage_reconcile",
 ]
 MovementPart = Literal[
     "receipt",
@@ -175,6 +187,7 @@ class OperationPreview(BaseModel):
     preview_token: str
     movements: list[MovementView]
     recent_restock: RecentRestock | None
+    suggested_unit_price_kopecks: int | None = None
 
 
 class OperationView(BaseModel):
@@ -184,6 +197,8 @@ class OperationView(BaseModel):
     actor_employee_id: UUID | None
     seller_employee_id: UUID | None
     seller_branch_id: UUID | None
+    suggested_unit_price_kopecks: int | None
+    actual_sale_total_kopecks: int | None
     occurred_at: datetime
     reason: str | None
     comment: str | None
@@ -193,6 +208,7 @@ class OperationView(BaseModel):
 class InventoryErrorDetail(BaseModel):
     code: str
     message: str
+    details: dict | None = None
 
 
 class InventoryError(BaseModel):

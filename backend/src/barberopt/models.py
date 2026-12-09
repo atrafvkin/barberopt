@@ -15,6 +15,10 @@ from barberopt.integrations.models import (
     ImportRun,
     ServiceReference,
 )
+from barberopt.inventory.camouflage_stock_models import (
+    CamouflagePackage,
+    CamouflageVolumeEvent,
+)
 from barberopt.inventory.models import (
     InventoryAdminGrant,
     InventoryBalance,
@@ -37,6 +41,8 @@ __all__ = [
     "AccountEvent",
     "AuthSession",
     "Branch",
+    "CamouflagePackage",
+    "CamouflageVolumeEvent",
     "DikidiCategoryRule",
     "DikidiConnection",
     "DikidiProfile",

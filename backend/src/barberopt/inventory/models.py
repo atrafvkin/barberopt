@@ -38,6 +38,11 @@ OPERATION_KINDS = (
     "sale",
     "count",
     "opening",
+    "camouflage_open",
+    "camouflage_consume",
+    "camouflage_correct",
+    "camouflage_report",
+    "camouflage_reconcile",
 )
 
 
@@ -133,7 +138,9 @@ class InventoryProduct(Timestamped, Base):
     normalized_barcode: Mapped[str | None] = mapped_column(Text)
     manufacturer_url: Mapped[str | None] = mapped_column(String(2048))
     retail_price_kopecks: Mapped[int | None] = mapped_column(BigInteger)
-    retail_price_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retail_price_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
     retail_price_import_source: Mapped[str | None] = mapped_column(String(160))
     camouflage_system: Mapped[str | None] = mapped_column(String(24))
     camouflage_component: Mapped[str | None] = mapped_column(String(16))
@@ -246,8 +253,7 @@ class InventoryOperation(Base):
             name="fk_inventory_operation_seller",
         ),
         CheckConstraint(
-            "kind IN ('receipt', 'issue', 'replace', 'finish', 'move', 'transfer', "
-            "'sale', 'count', 'opening')",
+            "kind IN (" + ", ".join(f"'{kind}'" for kind in OPERATION_KINDS) + ")",
             name="ck_inventory_operation_kind",
         ),
         CheckConstraint(
@@ -256,12 +262,27 @@ class InventoryOperation(Base):
             name="ck_inventory_operation_seller",
         ),
         CheckConstraint(
+            "kind = 'sale' OR (suggested_unit_price_kopecks IS NULL "
+            "AND actual_sale_total_kopecks IS NULL)",
+            name="ck_inventory_operation_sale_price_kind",
+        ),
+        CheckConstraint(
+            f"(suggested_unit_price_kopecks IS NULL OR suggested_unit_price_kopecks BETWEEN 0 AND {MAX_RETAIL_PRICE_KOPECKS}) "
+            f"AND (actual_sale_total_kopecks IS NULL OR actual_sale_total_kopecks BETWEEN 0 AND {MAX_RETAIL_PRICE_KOPECKS})",
+            name="ck_inventory_operation_sale_price_bounds",
+        ),
+        CheckConstraint(
             "length(idempotency_key) > 0 AND length(request_digest) = 64",
             name="ck_inventory_operation_request",
         ),
         CheckConstraint(
             "kind <> 'count' OR nullif(btrim(reason), '') IS NOT NULL",
             name="ck_inventory_operation_count_reason",
+        ),
+        CheckConstraint(
+            "kind NOT IN ('camouflage_correct', 'camouflage_report', 'camouflage_reconcile') "
+            "OR nullif(btrim(reason), '') IS NOT NULL",
+            name="ck_inventory_operation_camouflage_reason",
         ),
         Index("ix_inventory_operation_period", "organization_id", "occurred_at"),
         Index(
@@ -279,6 +300,8 @@ class InventoryOperation(Base):
     actor_employee_id: Mapped[UUID | None]
     seller_employee_id: Mapped[UUID | None]
     seller_branch_id: Mapped[UUID | None]
+    suggested_unit_price_kopecks: Mapped[int | None] = mapped_column(BigInteger)
+    actual_sale_total_kopecks: Mapped[int | None] = mapped_column(BigInteger)
     idempotency_key: Mapped[str] = mapped_column(String(128))
     request_digest: Mapped[str] = mapped_column(String(64))
     reason: Mapped[str | None] = mapped_column(String(500))

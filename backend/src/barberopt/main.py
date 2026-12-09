@@ -21,6 +21,7 @@ from barberopt.config import Settings
 from barberopt.db import create_database_engine
 from barberopt.errors import APIError, error_response
 from barberopt.integrations.dikidi_control.api import router as dikidi_control_router
+from barberopt.inventory.camouflage_stock_api import router as camouflage_stock_router
 from barberopt.inventory.catalog_api import router as inventory_catalog_router
 from barberopt.inventory.operations_api import router as inventory_operations_router
 from barberopt.organizations.api import router as organizations_router
@@ -131,6 +132,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dikidi_control_router,
         inventory_catalog_router,
         inventory_operations_router,
+        camouflage_stock_router,
     ):
         router.include_router(module_router)
     app.include_router(router)
