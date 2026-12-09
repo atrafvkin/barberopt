@@ -17,6 +17,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from barberopt.db import Base, Timestamped
 
+LATE_PROPOSAL_KOPECKS = 20_000
+
 
 class Workday(Timestamped, Base):
     __tablename__ = "workdays"
@@ -110,3 +112,143 @@ class Workday(Timestamped, Base):
     plan_resolution_reason: Mapped[str | None] = mapped_column(String(500))
     chair_id: Mapped[UUID | None]
     badge_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class WorkdayCheckinRequest(Base):
+    __tablename__ = "workday_checkin_requests"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("organization_id", "branch_id", "employee_id", "workday_id"),
+            (
+                "workdays.organization_id",
+                "workdays.branch_id",
+                "workdays.employee_id",
+                "workdays.id",
+            ),
+            name="fk_workday_checkin_request_workday",
+        ),
+    )
+
+    organization_id: Mapped[UUID] = mapped_column(primary_key=True)
+    employee_id: Mapped[UUID] = mapped_column(primary_key=True)
+    request_id: Mapped[UUID] = mapped_column(primary_key=True)
+    branch_id: Mapped[UUID]
+    workday_id: Mapped[UUID]
+    requested_work_shift_id: Mapped[UUID | None]
+
+
+class WorkdayViolation(Base):
+    __tablename__ = "workday_violations"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id", "workday_id", "kind", name="uq_workday_violation_kind"
+        ),
+        UniqueConstraint(
+            "organization_id", "workday_id", "id", name="uq_workday_violation_scope_id"
+        ),
+        ForeignKeyConstraint(
+            ("organization_id", "workday_id"),
+            ("workdays.organization_id", "workdays.id"),
+            name="fk_workday_violation_workday",
+        ),
+        ForeignKeyConstraint(
+            ("organization_id", "confirmed_by_account_id"),
+            ("accounts.organization_id", "accounts.id"),
+            name="fk_workday_violation_confirmer",
+        ),
+        ForeignKeyConstraint(
+            ("organization_id", "cancelled_by_account_id"),
+            ("accounts.organization_id", "accounts.id"),
+            name="fk_workday_violation_canceller",
+        ),
+        CheckConstraint(
+            "(kind = 'late' AND basis = 'work_shift_snapshot' AND late_seconds IS NOT NULL AND late_seconds > 0) OR "
+            "(kind = 'badge' AND basis = 'staff_review' AND late_seconds IS NULL AND confirmed_at IS NOT NULL)",
+            name="ck_workday_violation_basis",
+        ),
+        CheckConstraint(
+            "(confirmed_at IS NULL AND confirmed_by_account_id IS NULL AND confirmation_reason IS NULL) OR "
+            "(confirmed_at IS NOT NULL AND confirmed_at >= observed_at "
+            "AND confirmed_by_account_id IS NOT NULL AND NULLIF(btrim(confirmation_reason), '') IS NOT NULL)",
+            name="ck_workday_violation_confirmation",
+        ),
+        CheckConstraint(
+            "(cancelled_at IS NULL AND cancelled_by_account_id IS NULL AND cancellation_reason IS NULL) OR "
+            "(cancelled_at IS NOT NULL AND cancelled_at >= COALESCE(confirmed_at, observed_at) "
+            "AND cancelled_by_account_id IS NOT NULL AND NULLIF(btrim(cancellation_reason), '') IS NOT NULL)",
+            name="ck_workday_violation_cancellation",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID]
+    workday_id: Mapped[UUID]
+    kind: Mapped[str] = mapped_column(String(8))
+    basis: Mapped[str] = mapped_column(String(24))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    late_seconds: Mapped[int | None]
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    confirmed_by_account_id: Mapped[UUID | None]
+    confirmation_reason: Mapped[str | None] = mapped_column(String(500))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancelled_by_account_id: Mapped[UUID | None]
+    cancellation_reason: Mapped[str | None] = mapped_column(String(500))
+
+    @property
+    def status(self) -> str:
+        if self.cancelled_at is not None:
+            return "cancelled"
+        return "confirmed" if self.confirmed_at is not None else "pending"
+
+
+class WorkdayCorrection(Base):
+    __tablename__ = "workday_corrections"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id", "workday_id", name="uq_workday_correction_proposal"
+        ),
+        ForeignKeyConstraint(
+            ("organization_id", "workday_id", "violation_id"),
+            (
+                "workday_violations.organization_id",
+                "workday_violations.workday_id",
+                "workday_violations.id",
+            ),
+            name="fk_workday_correction_violation",
+        ),
+        ForeignKeyConstraint(
+            ("organization_id", "proposed_by_account_id"),
+            ("accounts.organization_id", "accounts.id"),
+            name="fk_workday_correction_proposer",
+        ),
+        ForeignKeyConstraint(
+            ("organization_id", "cancelled_by_account_id"),
+            ("accounts.organization_id", "accounts.id"),
+            name="fk_workday_correction_canceller",
+        ),
+        CheckConstraint(
+            f"amount_kopecks = {LATE_PROPOSAL_KOPECKS}",
+            name="ck_workday_correction_amount",
+        ),
+        CheckConstraint(
+            "(cancelled_at IS NULL AND cancelled_by_account_id IS NULL AND cancellation_reason IS NULL) OR "
+            "(cancelled_at IS NOT NULL AND cancelled_at >= proposed_at "
+            "AND cancelled_by_account_id IS NOT NULL AND NULLIF(btrim(cancellation_reason), '') IS NOT NULL)",
+            name="ck_workday_correction_cancellation",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID]
+    workday_id: Mapped[UUID]
+    violation_id: Mapped[UUID]
+    amount_kopecks: Mapped[int]
+    proposed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    proposed_by_account_id: Mapped[UUID]
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancelled_by_account_id: Mapped[UUID | None]
+    cancellation_reason: Mapped[str | None] = mapped_column(String(500))
+
+    @property
+    def status(self) -> str:
+        return "cancelled" if self.cancelled_at is not None else "proposed"

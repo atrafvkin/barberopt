@@ -29,6 +29,7 @@ from barberopt.inventory.catalog_api import router as inventory_catalog_router
 from barberopt.inventory.operations_api import router as inventory_operations_router
 from barberopt.organizations.api import router as organizations_router
 from barberopt.scheduling.api import router as scheduling_router
+from barberopt.scheduling.workday_api import router as workday_router
 
 logger = logging.getLogger("uvicorn.error").getChild("barberopt")
 mutation_methods = {"POST", "PUT", "PATCH", "DELETE"}
@@ -132,6 +133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         accounts_router,
         organizations_router,
         scheduling_router,
+        workday_router,
         dikidi_control_router,
         inventory_catalog_router,
         inventory_operations_router,

@@ -39,7 +39,12 @@ from barberopt.inventory.models import (
 )
 from barberopt.organizations.models import Branch, Organization
 from barberopt.scheduling.models import WorkShift
-from barberopt.scheduling.workday_models import Workday
+from barberopt.scheduling.workday_models import (
+    Workday,
+    WorkdayCheckinRequest,
+    WorkdayCorrection,
+    WorkdayViolation,
+)
 from barberopt.staff.models import Employee, EmployeeBranch
 
 __all__ = [
@@ -82,4 +87,7 @@ __all__ = [
     "ServiceReference",
     "WorkShift",
     "Workday",
+    "WorkdayCheckinRequest",
+    "WorkdayCorrection",
+    "WorkdayViolation",
 ]
