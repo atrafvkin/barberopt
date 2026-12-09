@@ -294,7 +294,18 @@ def prepare_report_lines(
             continue
 
         excluded.discard(line_id)
-        if decision.action == "include":
+        if decision.action in {"include", "confirm_distinct"}:
+            possible_repeat = line_id in maybe_duplicate
+            if possible_repeat and decision.action == "include":
+                raise _edit_error(
+                    "возможен повтор ручной услуги, подтвердите соответствие или различие"
+                )
+            if decision.action == "confirm_distinct" and (
+                not possible_repeat or decision.reason is None
+            ):
+                raise _edit_error(
+                    "укажите, почему это отдельная фактически оказанная услуга"
+                )
             if line.fulfilled is False:
                 raise _edit_error(
                     "источник явно отмечает услугу невыполненной. для исправления добавьте ручной факт"
@@ -364,5 +375,7 @@ def prepare_report_lines(
         sales=sales,
         excluded=sorted(excluded),
         missing=sorted(unresolved),
-        possible_matches=matches,
+        possible_matches=[
+            match for match in matches if match.source_line_id in unresolved
+        ],
     )

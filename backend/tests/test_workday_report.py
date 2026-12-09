@@ -338,8 +338,9 @@ def test_scoped_dikidi_default_requires_actual_performance(
         assert count(session_factory, DikidiSyncJob) == 0
 
 
+@pytest.mark.parametrize("action", ["match_manual", "confirm_distinct"])
 def test_manual_service_late_observation_requires_explicit_match_and_frozen_rates(
-    app, scenario, session_factory
+    app, scenario, session_factory, action
 ):
     with TestClient(app) as master, TestClient(app) as owner, TestClient(app) as admin:
         login(master, scenario)
@@ -380,15 +381,36 @@ def test_manual_service_late_observation_requires_explicit_match_and_frozen_rate
         assert draft["snapshot"]["totals"]["known_earnings_kopecks"] == 54_000
         assert draft["snapshot"]["totals"]["earnings_kopecks"] is None
 
+        tentative_include = {
+            **revision,
+            "service_decisions": [{"line_id": late_id, "action": "include"}],
+        }
+        refused = master.post(scenario.report + "/preview", json=tentative_include)
+        assert refused.status_code == 422, refused.json()
+        assert count(session_factory, WorkdayReportVersion) == 1
+        assert master.get(scenario.report).json()["latest"] == saved
+
         rates = {"haircut_rate_bps": 5_000, "sale_rate_bps": 1_100}
         assert admin.post(RULES, json=rates).status_code == 403
         assert owner.post(RULES, json=rates).json()["version"] == 2
-        revision["service_decisions"] = [
-            {"line_id": late_id, "action": "match_manual", "target_id": occurrence}
-        ]
+        if action == "match_manual":
+            selected = {"line_id": late_id, "action": action, "target_id": occurrence}
+            expected_earnings = 54_000
+        else:
+            distinct = {"line_id": late_id, "action": action}
+            assert (
+                master.post(
+                    scenario.report + "/preview",
+                    json={**revision, "service_decisions": [distinct]},
+                ).status_code
+                == 422
+            )
+            selected = {**distinct, "reason": "вторая услуга для другого клиента"}
+            expected_earnings = 108_000
+        revision["service_decisions"] = [selected]
         fixed = preview(master, scenario, revision)
         assert fixed["snapshot"]["rule"]["version"] == 1
-        assert fixed["snapshot"]["totals"]["earnings_kopecks"] == 54_000
+        assert fixed["snapshot"]["totals"]["earnings_kopecks"] == expected_earnings
         assert fixed["state"] == "complete"
         command_without_reason = command(revision, fixed)
         assert (
@@ -407,11 +429,18 @@ def test_manual_service_late_observation_requires_explicit_match_and_frozen_rate
         assert result.status_code == 200, result.json()
         second = result.json()
         assert second["version"] == 2
-        assert second["snapshot"]["services"][0]["matched_line_id"] == late_id
-        assert (
-            second["snapshot"]["services"][0]["actor_account_id"]
-            == saved["actor_account_id"]
-        )
+        rows = second["snapshot"]["services"]
+        manual = next(row for row in rows if row["origin"] == "manual")
+        assert manual["actor_account_id"] == saved["actor_account_id"]
+        assert second["confirmation"]["service_decisions"][0]["action"] == action
+        if action == "match_manual":
+            assert len(rows) == 1 and manual["matched_line_id"] == late_id
+        else:
+            assert len(rows) == 2 and manual["matched_line_id"] is None
+            assert (
+                second["confirmation"]["service_decisions"][0]["reason"]
+                == selected["reason"]
+            )
         assert (
             master.post(scenario.report + "/confirm", json=original_key).json() == saved
         )

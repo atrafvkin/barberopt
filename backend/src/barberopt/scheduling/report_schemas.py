@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool
 
 from barberopt.inventory.camouflage_procedure_schemas import (
+    MoneyKopecks,
     ProcedureView,
     RewardResult,
 )
@@ -118,7 +119,10 @@ class ReportSourceSnapshot(BaseModel):
 
 class ServiceDecision(InputModel):
     line_id: UUID
-    action: Literal["include", "exclude", "match_manual", "match_camouflage"]
+    action: Literal[
+        "include", "exclude", "match_manual", "match_camouflage", "confirm_distinct"
+    ]
+    reason: Comment | None = None
     quantity: ServiceQuantity | None = None
     category: OrdinaryCategory | None = None
     gross_kopecks: Amount | None = None
@@ -141,7 +145,7 @@ class SaleAmount(InputModel):
 
 class CamouflageDetails(InputModel):
     procedure_id: UUID
-    service_price_kopecks: Amount | None = None
+    service_price_kopecks: MoneyKopecks | None = None
     client_id: UUID | None = None
 
 
@@ -262,6 +266,7 @@ class ReportVersionView(BaseModel):
     created_at: AwareDatetime
     state: ReportState
     revision_reason: str | None
+    confirmation: ReportEdit
     source: ReportSourceSnapshot
     snapshot: WorkdayReportSnapshot
 

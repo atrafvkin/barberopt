@@ -60,6 +60,7 @@ def version_view(row: WorkdayReportVersion) -> ReportVersionView:
         created_at=row.created_at,
         state=row.state,
         revision_reason=row.revision_reason,
+        confirmation=ReportEdit.model_validate(row.confirmation),
         source=ReportSourceSnapshot.model_validate(row.source_snapshot),
         snapshot=WorkdayReportSnapshot.model_validate(row.snapshot),
     )
