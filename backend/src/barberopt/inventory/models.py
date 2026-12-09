@@ -378,9 +378,6 @@ class InventoryStockPolicy(Base):
             f"target_quantity BETWEEN 0 AND {MAX_QUANTITY}",
             name="ck_inventory_policy_target",
         ),
-        CheckConstraint(
-            "target_quantity >= minimum_quantity", name="ck_inventory_policy_order"
-        ),
     )
 
     organization_id: Mapped[UUID] = mapped_column(primary_key=True)

@@ -21,6 +21,7 @@ from barberopt.config import Settings
 from barberopt.db import create_database_engine
 from barberopt.errors import APIError, error_response
 from barberopt.integrations.dikidi_control.api import router as dikidi_control_router
+from barberopt.inventory.catalog_api import router as inventory_catalog_router
 from barberopt.organizations.api import router as organizations_router
 from barberopt.scheduling.api import router as scheduling_router
 
@@ -46,7 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
-        openapi_url=None,
+        openapi_url="/openapi.json" if active_settings.environment == "local" else None,
     )
     app.state.settings = active_settings
     app.state.session_factory = sessionmaker(engine, expire_on_commit=False)
@@ -83,7 +84,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(APIError)
     async def handle_api_error(_: Request, error: APIError) -> Response:
-        return error_response(error.status, error.code, error.message)
+        return error_response(
+            error.status, error.code, error.message, details=error.details
+        )
 
     @app.exception_handler(RequestValidationError)
     async def handle_invalid_request(
@@ -125,6 +128,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         organizations_router,
         scheduling_router,
         dikidi_control_router,
+        inventory_catalog_router,
     ):
         router.include_router(module_router)
     app.include_router(router)

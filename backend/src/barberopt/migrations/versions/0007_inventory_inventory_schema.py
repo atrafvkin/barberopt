@@ -355,9 +355,6 @@ def upgrade() -> None:
             name="ck_inventory_policy_minimum",
         ),
         sa.CheckConstraint(
-            "target_quantity >= minimum_quantity", name="ck_inventory_policy_order"
-        ),
-        sa.CheckConstraint(
             "target_quantity BETWEEN 0 AND 1000000000",
             name="ck_inventory_policy_target",
         ),
