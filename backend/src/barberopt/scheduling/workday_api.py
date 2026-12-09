@@ -1,11 +1,16 @@
 from uuid import UUID
 
 from fastapi import APIRouter
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from barberopt.auth.dependencies import CurrentAccount
 from barberopt.db import DatabaseSession
+from barberopt.errors import APIError
+from barberopt.inventory.access import lock_inventory
 from barberopt.scheduling import workday as attendance
+from barberopt.scheduling.report_dikidi import request_report_refresh
+from barberopt.scheduling.report_schemas import ReportRefresh
 from barberopt.scheduling.workday_access import (
     get_workday,
     workday_corrections,
@@ -24,6 +29,10 @@ from barberopt.scheduling.workday_schemas import (
 )
 
 router = APIRouter(prefix="/workdays", tags=["workdays and attendance"])
+
+
+class FinishView(WorkdayView):
+    report_refresh: ReportRefresh | None = None
 
 
 def _view(session: Session, workday: Workday) -> WorkdayView:
@@ -88,10 +97,19 @@ def confirm_badge(
 @router.post("/{workday_id}/finish", summary="зафиксировать окончание работы")
 def finish(
     workday_id: UUID, account: CurrentAccount, session: DatabaseSession
-) -> WorkdayView:
-    workday, _ = attendance.finish_workday(session, account, workday_id)
-    view = _view(session, workday)
+) -> FinishView:
+    workday, first = attendance.finish_workday(session, account, workday_id)
+    view = FinishView(**_view(session, workday).model_dump())
     session.commit()
+    if first:
+        # Persist the actual end even if the integration queue is unavailable.
+        try:
+            with session.begin():
+                lock_inventory(session, view.organization_id)
+                scoped = get_workday(session, account, view.id)
+                view.report_refresh = request_report_refresh(session, scoped)
+        except (APIError, SQLAlchemyError):
+            view.report_refresh = ReportRefresh(state="unavailable")
     return view
 
 

@@ -10,6 +10,7 @@ from alembic.config import Config
 from conftest import ALEMBIC_INI
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from barberopt.auth.models import Account, Role
@@ -17,11 +18,19 @@ from barberopt.auth.security import password_hasher
 from barberopt.bootstrap import DEMO_ACCOUNTS, bootstrap_demo
 from barberopt.config import Settings
 from barberopt.db import create_database_engine
+from barberopt.integrations.dikidi_data.contracts import (
+    Interval,
+    Observation,
+    ScheduleDay,
+    Section,
+)
+from barberopt.integrations.dikidi_data.sync import apply_observation, bind_employee
 from barberopt.inventory.configuration import create_location, set_chair_preference
 from barberopt.inventory.models import InventoryMovement
 from barberopt.main import create_app
 from barberopt.organizations.models import Branch
 from barberopt.scheduling import workday as attendance
+from barberopt.scheduling import workday_api
 from barberopt.scheduling.models import WorkShift
 from barberopt.scheduling.workday_models import (
     Workday,
@@ -421,6 +430,113 @@ def test_concurrent_checkin_requests_share_one_workday(app, workplace, session_f
         assert (
             session.scalar(select(func.count()).select_from(WorkdayCheckinRequest)) == 2
         )
+
+
+def test_dikidi_schedule_resync_keeps_confirmed_workday(
+    client, workplace, monkeypatch, session_factory
+):
+    clock = [START + timedelta(minutes=5)]
+    monkeypatch.setattr(attendance, "utc_now", lambda: clock[0])
+    branch_scope = {
+        "organization_id": workplace.organization_id,
+        "branch_id": workplace.first,
+    }
+    project = "901"
+    worker = "synthetic-employee"
+    day = START.date()
+
+    def observe(session, row, observed_at):
+        apply_observation(
+            session,
+            **branch_scope,
+            observation=Observation(
+                project,
+                day,
+                day,
+                captured_at=observed_at,
+                schedule=Section("complete", (row,)),
+            ),
+        )
+
+    with session_factory.begin() as session:
+        bind_employee(
+            session,
+            **branch_scope,
+            project_id=project,
+            employee_external_id=worker,
+            employee_id=workplace.employee_id,
+        )
+        observe(
+            session,
+            ScheduleDay(worker, day, (Interval(START, START + timedelta(hours=4)),)),
+            clock[0],
+        )
+    login(client, workplace)
+    arrival = client.post(
+        f"{API}/check-in", json=checkin_request(workplace.first)
+    ).json()
+    assert timestamp(arrival["planned_starts_at"]) == START
+    plan_id = UUID(arrival["work_shift_id"])
+    clock[0] += timedelta(hours=2)
+    detail = f"{API}/{arrival['id']}"
+    ended = client.post(f"{detail}/finish").json()
+
+    shifted = START + timedelta(hours=1)
+    with session_factory.begin() as session:
+        observe(
+            session,
+            ScheduleDay(
+                worker, day, (Interval(shifted, shifted + timedelta(hours=4)),)
+            ),
+            clock[0] + timedelta(minutes=1),
+        )
+        assert session.get_one(WorkShift, plan_id).starts_at == shifted
+    with session_factory.begin() as session:
+        observe(
+            session,
+            ScheduleDay(worker, day, day_off=True),
+            clock[0] + timedelta(minutes=2),
+        )
+        assert session.get_one(WorkShift, plan_id).cancelled_at is not None
+    after = client.get(detail).json()
+    for key in (
+        "work_shift_id",
+        "planned_starts_at",
+        "planned_ends_at",
+        "checked_in_at",
+        "ended_at",
+        "violations",
+    ):
+        assert after[key] == ended[key]
+
+
+def test_finish_survives_queue_failure_and_does_not_repeat_the_request(
+    client, workplace, monkeypatch, session_factory
+):
+    calls = []
+
+    def failed_refresh(session, day):
+        calls.append(day.id)
+        assert day.ended_at is not None
+        raise SQLAlchemyError("synthetic queue failure")
+
+    monkeypatch.setattr(workday_api, "request_report_refresh", failed_refresh)
+    login(client, workplace)
+    first = client.post(f"{API}/check-in", json=checkin_request(workplace.first)).json()
+    path = f"{API}/{first['id']}"
+    result = client.post(f"{path}/finish")
+    assert result.status_code == 200
+    ended = result.json()
+    assert (
+        ended["status"] == "ended" and ended["report_refresh"]["state"] == "unavailable"
+    )
+    with session_factory() as session:
+        assert session.get_one(Workday, UUID(first["id"])).ended_at == timestamp(
+            ended["ended_at"]
+        )
+    repeat = client.post(f"{path}/finish").json()
+    assert repeat["ended_at"] == ended["ended_at"] and repeat["report_refresh"] is None
+    assert calls == [UUID(first["id"])]
 
 
 def test_upgrade_from_populated_0009_preserves_planned_shift(
