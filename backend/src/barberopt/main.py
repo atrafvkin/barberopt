@@ -20,6 +20,7 @@ from barberopt.auth.security import LoginLimiter, password_hasher
 from barberopt.config import Settings
 from barberopt.db import create_database_engine
 from barberopt.errors import APIError, error_response
+from barberopt.finance.mutation_api import router as finance_mutation_router
 from barberopt.integrations.dikidi_control.api import router as dikidi_control_router
 from barberopt.inventory.camouflage_procedure_api import (
     router as camouflage_procedure_router,
@@ -140,6 +141,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         workday_router,
         workday_report_router,
         workday_inventory_router,
+        finance_mutation_router,
         dikidi_control_router,
         inventory_catalog_router,
         inventory_operations_router,
