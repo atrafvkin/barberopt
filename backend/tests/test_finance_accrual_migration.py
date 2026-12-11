@@ -19,8 +19,8 @@ from test_finance_accrual import (
     manual_edit,
     workday_report,
 )
-from test_workday_inventory import day_start, login, report_payload, send
 from test_workday_inventory import app as app  # noqa: PLC0414 (pytest fixture)
+from test_workday_inventory import day_start, login, report_payload, send
 from test_workday_inventory import retail as retail  # noqa: PLC0414 (pytest fixture)
 from test_workday_inventory import scenario as scenario  # noqa: PLC0414 (pytest fixture)
 
