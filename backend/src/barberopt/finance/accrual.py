@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from barberopt.auth.models import Account, Role
 from barberopt.errors import APIError
 from barberopt.finance.ledger import append_operation
-from barberopt.finance.models import FinanceOperation
+from barberopt.finance.models import MAX_FINANCE_AMOUNT, FinanceOperation
 from barberopt.inventory.access import lock_inventory
 from barberopt.scheduling.report_models import WorkdayReportVersion
 from barberopt.scheduling.report_schemas import ReportWindow
@@ -67,6 +67,12 @@ def _components(report: WorkdayReportVersion) -> Components:
             409,
             "finance_report_amount_incomplete",
             "для начисления нужен полный подтверждённый расчёт",
+        )
+    if values.total > MAX_FINANCE_AMOUNT:
+        raise APIError(
+            422,
+            "finance_report_amount_out_of_range",
+            "сумма подтверждённого заработка выходит за пределы журнала",
         )
     return values
 
@@ -157,6 +163,7 @@ def _post(
         branch_id=day.branch_id,
         workday_id=day.id,
         report_version=report.version,
+        related_operation_id=previous.id if previous is not None else None,
         period_starts_at=window.begins_at,
         period_ends_at=window.ends_at,
         reason=inclusion_reason
