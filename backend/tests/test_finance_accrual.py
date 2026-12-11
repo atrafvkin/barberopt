@@ -266,6 +266,20 @@ def test_reduced_report_preserves_real_payout_and_records_overpayment(
         assert rows[2].ordinary_reward_kopecks == -45_000
         assert rows[2].reason == correction["revision_reason"]
         _, _, preview = payout_preview(owner, scenario, 1)
+        balance = preview["balance"]
+        assert (
+            balance["due_kopecks"],
+            balance["advance_kopecks"],
+            balance["overpayment_kopecks"],
+        ) == (0, 0, 45_000)
+        assert balance["overpayments"] == [
+            {
+                "operation_id": str(rows[2].id),
+                "amount_kopecks": 45_000,
+                "kind": "accrual_delta",
+                "reason": correction["revision_reason"],
+            }
+        ]
         assert (
             preview["payout_settlement_kopecks"] == 0
             and preview["payout_advance_kopecks"] == 1
