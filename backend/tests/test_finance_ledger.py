@@ -1,0 +1,560 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
+from threading import Barrier
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.exc import IntegrityError
+
+from barberopt.auth.models import Account, Role
+from barberopt.bootstrap import DEMO_ACCOUNTS, bootstrap_demo
+from barberopt.config import Settings
+from barberopt.finance.ledger import account_balance, pending_violation_reversals
+from barberopt.finance.models import FinanceOperation
+from barberopt.main import create_app
+from barberopt.organizations.models import Branch, Organization
+from barberopt.scheduling import workday as attendance
+from barberopt.scheduling.models import WorkShift
+from barberopt.staff.models import Employee
+
+API = "/api/v1/finance"
+HEADERS = {"X-Barberopt-Request": "1"}
+
+
+@dataclass(frozen=True)
+class Scenario:
+    organization_id: UUID
+    employee_id: UUID
+    branch_id: UUID
+    another_employee_id: UUID
+    foreign_employee_id: UUID
+    password: str = field(repr=False)
+
+    @property
+    def master(self) -> str:
+        return f"{API}/masters/{self.employee_id}"
+
+
+@pytest.fixture
+def scenario(session_factory) -> Scenario:
+    password = token_urlsafe(27)
+    with session_factory.begin() as session:
+        org = bootstrap_demo(session, password)
+        employee = session.scalar(
+            select(Account.employee_id).where(
+                Account.organization_id == org.id, Account.role == Role.MASTER
+            )
+        )
+        first = session.scalar(
+            select(Branch.id)
+            .where(Branch.organization_id == org.id)
+            .order_by(Branch.code)
+        )
+        foreign = Organization(
+            slug="finance-test-other", name="Другая учебная организация"
+        )
+        session.add(foreign)
+        session.flush()
+        another = Employee(organization_id=org.id, name="Другой учебный мастер")
+        outside = Employee(organization_id=foreign.id, name="Внешний учебный мастер")
+        session.add_all((another, outside))
+        session.flush()
+        return Scenario(org.id, employee, first, another.id, outside.id, password)
+
+
+@pytest.fixture
+def app(postgres_url):
+    return create_app(Settings(database_url=postgres_url, environment="local"))
+
+
+@pytest.fixture
+def client(app, scenario):
+    with TestClient(app, headers=HEADERS) as application:
+        login(application, scenario)
+        yield application
+
+
+def login(client, scenario, role=Role.OWNER):
+    client.cookies.clear()
+    result = client.post(
+        "/api/v1/auth/login",
+        json={"email": DEMO_ACCOUNTS[role], "password": scenario.password},
+    )
+    assert result.status_code == 200
+
+
+def opening(client, scenario, amount: int, **extra):
+    return client.post(
+        f"{scenario.master}/opening",
+        json={
+            "key": "opening",
+            "reason": "Подтверждённое учебное состояние",
+            "balance_kopecks": amount,
+            **extra,
+        },
+    )
+
+
+def adjustment(client, scenario, amount: int, key: str, **extra):
+    return client.post(
+        f"{scenario.master}/adjustments",
+        json={
+            "key": key,
+            "reason": "Учебная финансовая сверка",
+            "amount_kopecks": amount,
+            **extra,
+        },
+    )
+
+
+def quote_and_post(client, scenario, amount: int, key: str, *, resource="payouts"):
+    link = f"{scenario.master}/{resource}"
+    request = {"amount_kopecks": amount}
+    quote = client.post(f"{link}/preview", json=request)
+    assert quote.status_code == 200, quote.json()
+    data = quote.json()
+    if data["payout_advance_kopecks"]:
+        request["confirmed_advance_kopecks"] = data["payout_advance_kopecks"]
+    response = client.post(
+        link, json={**request, "key": key, "preview_token": data["preview_token"]}
+    )
+    assert response.status_code == 200, response.json()
+    return response.json()
+
+
+def reverse(client, operation_id, key="reverse"):
+    return client.post(
+        f"{API}/operations/{operation_id}/reverse",
+        json={"key": key, "reason": "Ошибка документа подтверждена"},
+    )
+
+
+def state(session_factory, scenario):
+    with session_factory() as session:
+        result = account_balance(
+            session,
+            organization_id=scenario.organization_id,
+            employee_id=scenario.employee_id,
+        )
+        assert result.balance_kopecks == (
+            result.due_kopecks
+            - result.advance_kopecks
+            - result.overpayment_kopecks
+            - result.unreconciled_debit_kopecks
+        )
+        return result
+
+
+def test_effective_date_preview_and_retry_after_later_credit(
+    client, scenario, session_factory
+):
+    old_date = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    newer_date = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    first = opening(client, scenario, 188_000, effective_at=newer_date)
+    assert first.status_code == 200
+    assert (
+        opening(client, scenario, 188_000, effective_at=newer_date).json()
+        == first.json()
+    )
+    assert opening(client, scenario, 500, key="another-opening").status_code == 409
+    assert datetime.fromisoformat(
+        first.json()["effective_at"]
+    ) == datetime.fromisoformat(newer_date)
+    assert datetime.fromisoformat(first.json()["recorded_at"]) > datetime.fromisoformat(
+        newer_date
+    )
+
+    preview_link = f"{scenario.master}/payouts/preview"
+    post_link = f"{scenario.master}/payouts"
+    assert client.post(preview_link, json={"amount_kopecks": True}).status_code == 422
+    assert client.post(preview_link, json={"amount_kopecks": 1.5}).status_code == 422
+    draft = {"amount_kopecks": 100_000}
+    quote = client.post(preview_link, json=draft).json()
+    assert state(session_factory, scenario).revision == 1
+    post = {**draft, "key": "partial", "preview_token": quote["preview_token"]}
+    assert (
+        client.post(post_link, json={**post, "effective_at": old_date}).status_code
+        == 409
+    )
+    assert (
+        client.post(post_link, json={**post, "amount_kopecks": 100_001}).status_code
+        == 409
+    )
+    assert client.post(f"{scenario.master}/advances", json=post).status_code == 409
+    assert (
+        client.post(
+            f"{API}/masters/{scenario.another_employee_id}/payouts", json=post
+        ).status_code
+        == 409
+    )
+    paid = client.post(post_link, json=post)
+    assert paid.status_code == 200, paid.json()
+    assert paid.json()["payout_settlement_kopecks"] == 100_000
+    assert paid.json()["payout_advance_kopecks"] == 0
+    assert state(session_factory, scenario).due_kopecks == 88_000
+
+    assert (
+        adjustment(
+            client, scenario, 15_000, "later-credit", effective_at=old_date
+        ).status_code
+        == 200
+    )
+    assert state(session_factory, scenario).due_kopecks == 103_000
+    retry = client.post(post_link, json={**post, "preview_token": "0" * 64})
+    assert retry.json() == paid.json()
+    conflict = client.post(post_link, json={**post, "amount_kopecks": 100_001})
+    assert (
+        conflict.status_code == 409
+        and conflict.json()["error"]["code"] == "finance_request_conflict"
+    )
+
+    dated_quote = client.post(
+        preview_link, json={**draft, "effective_at": old_date}
+    ).json()
+    assert (
+        client.post(
+            post_link,
+            json={
+                **post,
+                "key": "dated",
+                "effective_at": newer_date,
+                "preview_token": dated_quote["preview_token"],
+            },
+        ).json()["error"]["code"]
+        == "finance_preview_stale"
+    )
+    assert state(session_factory, scenario).revision == 3
+
+
+def test_advance_split_fifo_and_reversal_after_more_credits(
+    client, scenario, session_factory
+):
+    assert opening(client, scenario, 400_000).status_code == 200
+    path = f"{scenario.master}/payouts"
+    data = {"amount_kopecks": 600_000}
+    preview = client.post(f"{path}/preview", json=data).json()
+    assert (
+        preview["payout_settlement_kopecks"],
+        preview["payout_advance_kopecks"],
+    ) == (400_000, 200_000)
+    assert preview["projected_balance"]["advance_kopecks"] == 200_000
+    payload = {**data, "key": "with-advance", "preview_token": preview["preview_token"]}
+    rejected = client.post(path, json=payload)
+    assert (
+        rejected.status_code == 409
+        and rejected.json()["error"]["code"] == "finance_advance_confirmation_required"
+    )
+    assert (
+        client.post(
+            path, json={**payload, "confirmed_advance_kopecks": 199_999}
+        ).status_code
+        == 409
+    )
+    first = client.post(
+        path, json={**payload, "confirmed_advance_kopecks": 200_000}
+    ).json()
+    assert (
+        first["payout_total_kopecks"] == 600_000 and first["amount_kopecks"] == -600_000
+    )
+    second = quote_and_post(
+        client, scenario, 100_000, "second-advance", resource="advances"
+    )
+    assert state(session_factory, scenario).advance_kopecks == 300_000
+
+    assert adjustment(client, scenario, 250_000, "next-credit").status_code == 200
+    after_credit = state(session_factory, scenario)
+    assert after_credit.advance_kopecks == 50_000 and after_credit.due_kopecks == 0
+    restored = reverse(client, first["id"], "undo-first")
+    assert restored.status_code == 200, restored.json()
+    assert (
+        restored.json()["amount_kopecks"] == 600_000
+        and restored.json()["related_operation_id"] == first["id"]
+    )
+    assert reverse(client, first["id"], "undo-first").json() == restored.json()
+    assert reverse(client, first["id"], "undo-first-again").status_code == 409
+    assert (
+        reverse(client, restored.json()["id"], "undo-the-reversal").status_code == 409
+    )
+    settled = state(session_factory, scenario)
+    assert (
+        settled.due_kopecks,
+        settled.advance_kopecks,
+        settled.overpayment_kopecks,
+    ) == (550_000, 0, 0)
+    assert reverse(client, second["id"], "undo-second").status_code == 200
+    assert state(session_factory, scenario).due_kopecks == 650_000
+
+
+def test_negative_adjustment_and_cash_evidence_remain_distinct(
+    client, scenario, session_factory
+):
+    assert opening(client, scenario, 1000).status_code == 200
+    quote_and_post(client, scenario, 1000, "paid")
+    excess = adjustment(client, scenario, -1600, "negative")
+    assert excess.status_code == 200, excess.json()
+    negative_id = excess.json()["id"]
+    negative = state(session_factory, scenario)
+    assert (
+        negative.due_kopecks,
+        negative.overpayment_kopecks,
+        negative.unreconciled_debit_kopecks,
+    ) == (0, 1000, 600)
+    assert str(negative.overpayments[0].operation_id) == negative_id
+    assert negative.overpayments[0].reason == excess.json()["reason"]
+    quote_and_post(client, scenario, 300, "separate-advance", resource="advances")
+    combined = state(session_factory, scenario)
+    assert (combined.advance_kopecks, combined.overpayment_kopecks) == (300, 1000)
+    assert adjustment(client, scenario, 500, "subsequent-credit").status_code == 200
+    credit = state(session_factory, scenario)
+    assert (credit.due_kopecks, credit.advance_kopecks, credit.overpayment_kopecks) == (
+        200,
+        0,
+        1000,
+    )
+    assert reverse(client, negative_id, "remove-source").status_code == 200
+    restored = state(session_factory, scenario)
+    assert (
+        restored.due_kopecks,
+        restored.overpayment_kopecks,
+        restored.unreconciled_debit_kopecks,
+    ) == (200, 0, 0)
+
+
+def test_reversal_removes_only_overpayment_supported_by_that_document(
+    client, scenario, session_factory
+):
+    assert opening(client, scenario, 1000).status_code == 200
+    first = quote_and_post(client, scenario, 600, "first-payment")
+    quote_and_post(client, scenario, 400, "second-payment")
+    assert adjustment(client, scenario, -800, "negative").status_code == 200
+    assert state(session_factory, scenario).overpayment_kopecks == 800
+    assert reverse(client, first["id"]).status_code == 200
+    remaining = state(session_factory, scenario)
+    assert remaining.overpayment_kopecks == 200 and remaining.due_kopecks == 0
+
+
+def test_unpaid_negative_adjustment_does_not_consume_future_credit(
+    client, scenario, session_factory
+):
+    debit = adjustment(client, scenario, -2500, "documented-debit")
+    assert debit.status_code == 200
+    before_credit = state(session_factory, scenario)
+    assert before_credit.overpayment_kopecks == 0
+    assert before_credit.unreconciled_debit_kopecks == 2500
+    assert adjustment(client, scenario, 1500, "earned").status_code == 200
+    after_credit = state(session_factory, scenario)
+    assert after_credit.due_kopecks == 1500
+    assert after_credit.unreconciled_debit_kopecks == 2500
+    assert reverse(client, debit.json()["id"]).status_code == 200
+    assert state(session_factory, scenario).due_kopecks == 1500
+
+
+def test_opening_advance_reversal_after_earnings(client, scenario, session_factory):
+    source = opening(client, scenario, -2500).json()
+    assert source["payout_total_kopecks"] is None
+    assert state(session_factory, scenario).advance_kopecks == 2500
+    assert adjustment(client, scenario, 1200, "verified-credit").status_code == 200
+    assert state(session_factory, scenario).advance_kopecks == 1300
+    assert reverse(client, source["id"], "reverse-opening").status_code == 200
+    result = state(session_factory, scenario)
+    assert (
+        result.due_kopecks == 1200
+        and result.advance_kopecks == result.overpayment_kopecks == 0
+    )
+    assert opening(client, scenario, 500, key="reopen").status_code == 409
+
+
+@pytest.mark.parametrize("same_key", [False, True])
+def test_two_concurrent_registrations_share_one_account_revision(
+    app, scenario, client, session_factory, same_key
+):
+    assert opening(client, scenario, 100_000).status_code == 200
+    path = f"{scenario.master}/payouts"
+    request = {"amount_kopecks": 75_000}
+    token = client.post(f"{path}/preview", json=request).json()["preview_token"]
+    barrier = Barrier(2)
+
+    def pay(index):
+        with TestClient(app, headers=HEADERS) as contender:
+            login(contender, scenario)
+            barrier.wait(timeout=10)
+            return contender.post(
+                path,
+                json={
+                    **request,
+                    "key": "same" if same_key else f"pay-{index}",
+                    "preview_token": token,
+                },
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(pay, range(2)))
+    assert sorted(result.status_code for result in results) == (
+        [200, 200] if same_key else [200, 409]
+    )
+    if same_key:
+        assert results[0].json()["id"] == results[1].json()["id"]
+    else:
+        rejected = next(result for result in results if result.status_code == 409)
+        assert rejected.json()["error"]["code"] == "finance_preview_stale"
+    remaining = state(session_factory, scenario)
+    assert remaining.revision == 2 and remaining.due_kopecks == 25_000
+
+
+def test_violation_approval_and_separate_financial_compensation(
+    client, scenario, session_factory, monkeypatch
+):
+    arrival = datetime.now(UTC) - timedelta(minutes=5)
+    monkeypatch.setattr(attendance, "utc_now", lambda: arrival)
+    with session_factory.begin() as session:
+        session.add(
+            WorkShift(
+                organization_id=scenario.organization_id,
+                branch_id=scenario.branch_id,
+                employee_id=scenario.employee_id,
+                starts_at=arrival - timedelta(minutes=10),
+                ends_at=arrival + timedelta(hours=2),
+            )
+        )
+    assert opening(client, scenario, 50_000).status_code == 200
+    login(client, scenario, Role.MASTER)
+    started = client.post(
+        "/api/v1/workdays/check-in",
+        json={"branch_id": str(scenario.branch_id), "request_id": str(uuid4())},
+    )
+    assert started.status_code == 200, started.json()
+    day = started.json()
+    path = f"/api/v1/workdays/{day['id']}/violations"
+    violation = day["violations"][0]
+    request = {"reason": "Факт проверен", "decision": "confirm"}
+    login(client, scenario, Role.ADMIN)
+    assert client.post(f"{path}/late/review", json=request).status_code == 200
+    assert (
+        adjustment(
+            client, scenario, -20_000, "admin-late", violation_id=violation["id"]
+        ).status_code
+        == 403
+    )
+    assert state(session_factory, scenario).due_kopecks == 50_000
+    login(client, scenario)
+    assert (
+        adjustment(
+            client, scenario, -123, "incorrect-late", violation_id=violation["id"]
+        ).status_code
+        == 422
+    )
+    applied = adjustment(
+        client, scenario, -20_000, "confirmed-late", violation_id=violation["id"]
+    )
+    assert applied.status_code == 200, applied.json()
+    assert applied.json()["workday_id"] == day["id"]
+    assert (
+        adjustment(
+            client, scenario, -20_000, "duplicate-late", violation_id=violation["id"]
+        ).status_code
+        == 409
+    )
+    assert state(session_factory, scenario).due_kopecks == 30_000
+
+    login(client, scenario, Role.ADMIN)
+    assert (
+        client.post(
+            f"{path}/late/review", json={**request, "decision": "cancel"}
+        ).status_code
+        == 200
+    )
+    assert reverse(client, applied.json()["id"]).status_code == 403
+    assert state(session_factory, scenario).due_kopecks == 30_000
+    with session_factory() as session:
+        pending = pending_violation_reversals(
+            session, organization_id=scenario.organization_id
+        )
+        assert [str(row.id) for row in pending] == [applied.json()["id"]]
+
+    login(client, scenario)
+    assert reverse(client, applied.json()["id"]).status_code == 200
+    assert state(session_factory, scenario).due_kopecks == 50_000
+    with session_factory() as session:
+        assert (
+            pending_violation_reversals(
+                session, organization_id=scenario.organization_id
+            )
+            == []
+        )
+        assert session.scalar(select(func.count()).select_from(FinanceOperation)) == 3
+
+    login(client, scenario, Role.ADMIN)
+    badge = client.post(f"{path}/badge/review", json=request)
+    assert badge.status_code == 200
+    badge_id = next(
+        item["id"] for item in badge.json()["violations"] if item["kind"] == "badge"
+    )
+    assert state(session_factory, scenario).due_kopecks == 50_000
+    login(client, scenario)
+    other_master = client.post(
+        f"{API}/masters/{scenario.another_employee_id}/adjustments",
+        json={
+            "key": "other-badge",
+            "reason": "Проверка",
+            "amount_kopecks": -3500,
+            "violation_id": badge_id,
+        },
+    )
+    assert other_master.status_code == 404
+    badge_adjustment = adjustment(
+        client, scenario, -3500, "badge", violation_id=badge_id
+    )
+    assert badge_adjustment.status_code == 200
+    assert badge_adjustment.json()["amount_kopecks"] == -3500
+    assert state(session_factory, scenario).due_kopecks == 46_500
+
+
+def test_money_scope_and_database_immutability(client, scenario, session_factory):
+    out = f"{API}/masters/{scenario.foreign_employee_id}"
+    assert (
+        client.post(f"{out}/payouts/preview", json={"amount_kopecks": 100}).status_code
+        == 404
+    )
+    for role in (Role.MASTER, Role.ADMIN):
+        login(client, scenario, role)
+        assert opening(client, scenario, 100).status_code == 403
+        assert (
+            client.post(
+                f"{scenario.master}/payouts/preview", json={"amount_kopecks": 100}
+            ).status_code
+            == 403
+        )
+    login(client, scenario)
+    result = opening(client, scenario, 100)
+    assert result.status_code == 200
+    row = result.json()
+    with pytest.raises(IntegrityError) as invalid, session_factory.begin() as session:
+        session.add(
+            FinanceOperation(
+                organization_id=scenario.organization_id,
+                employee_id=scenario.employee_id,
+                sequence=2,
+                kind="reversal",
+                amount_kopecks=-101,
+                effective_at=datetime.now(UTC),
+                actor_account_id=UUID(row["actor_account_id"]),
+                idempotency_key="test-invalid-link",
+                request_digest="0" * 64,
+                reason="Учебная проверка",
+                related_operation_id=UUID(row["id"]),
+            )
+        )
+    assert invalid.value.orig.sqlstate == "23514"
+    for statement in (
+        update(FinanceOperation).values(reason="Изменение"),
+        delete(FinanceOperation),
+        text("TRUNCATE finance_operations"),
+    ):
+        with pytest.raises(IntegrityError) as error, session_factory.begin() as session:
+            session.execute(statement)
+        assert error.value.orig.sqlstate == "23514"
+    assert state(session_factory, scenario).due_kopecks == 100
