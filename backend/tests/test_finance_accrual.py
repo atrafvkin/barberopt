@@ -358,6 +358,51 @@ def test_partial_enrollment_and_confirmed_camouflage_shortage(
         assert entry.camouflage_reward_kopecks == 31_500 and entry.tips_kopecks == 0
 
 
+def test_real_advance_is_consumed_by_the_next_confirmed_report(
+    app, scenario, session_factory
+):
+    with TestClient(app) as master, TestClient(app) as owner:
+        login(master, scenario)
+        login(owner, scenario, Role.OWNER)
+        first = day_start(master, scenario)
+        send(master, first + "/finish")
+        initial, _ = workday_report(
+            master, first, manual_edit(800_000, tips=40_000), "advance-first-shift"
+        )
+        assert initial["snapshot"]["totals"]["earnings_kopecks"] == 400_000
+
+        url, command, projection = payout_preview(owner, scenario, 600_000)
+        assert projection["payout_settlement_kopecks"] == 400_000
+        assert projection["payout_advance_kopecks"] == 200_000
+        payout = send(owner, url, {**command, "confirmed_advance_kopecks": 200_000})
+        assert payout["payout_total_kopecks"] == 600_000
+        _, stale_payment, before = payout_preview(owner, scenario, 30_000)
+        assert before["balance"]["due_kopecks"] == 0
+        assert before["balance"]["advance_kopecks"] == 200_000
+
+        next_day = day_start(master, scenario)
+        send(master, next_day + "/finish")
+        next_report, _ = workday_report(
+            master, next_day, manual_edit(500_000, tips=25_000), "advance-next-shift"
+        )
+        assert next_report["snapshot"]["totals"]["earnings_kopecks"] == 250_000
+        send(
+            owner,
+            url,
+            {**stale_payment, "confirmed_advance_kopecks": 30_000},
+            status=409,
+        )
+        _, _, after = payout_preview(owner, scenario, 1)
+        assert after["balance"]["due_kopecks"] == 50_000
+        assert after["balance"]["advance_kopecks"] == 0
+        assert after["balance"]["overpayment_kopecks"] == 0
+        assert [row.amount_kopecks for row in entries(session_factory, scenario)] == [
+            400_000,
+            -600_000,
+            250_000,
+        ]
+
+
 def test_one_master_three_branches_uses_network_account(app, scenario, session_factory):
     with session_factory.begin() as session:
         third = Branch(
