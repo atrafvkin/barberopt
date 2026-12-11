@@ -87,17 +87,25 @@ class _Projection:
             for cash_id, amount in allocations.items():
                 prior[cash_id] = prior.get(cash_id, 0) + amount
 
-    def remember_spent_credits(self, operation: FinanceOperation, amount: int) -> None:
+    def remember_spent_credit(
+        self, debit_id: UUID, credit_id: UUID, amount: int
+    ) -> None:
+        prior = self.spent_credits.setdefault(debit_id, {})
+        prior[credit_id] = prior.get(credit_id, 0) + amount
+
+    def spend_due(self, debit_id: UUID, amount: int) -> int:
+        reduction = min(self.due, amount)
+        self.due -= reduction
+        tracked = reduction
         for credit_id, available in self.payable_credits.items():
-            if not amount:
+            if not tracked:
                 break
-            spent = min(amount, available)
+            spent = min(tracked, available)
             if spent:
                 self.payable_credits[credit_id] -= spent
-                amount -= spent
-                if operation.kind in {"payout", "adjustment", "accrual_delta"}:
-                    prior = self.spent_credits.setdefault(operation.id, {})
-                    prior[credit_id] = prior.get(credit_id, 0) + spent
+                tracked -= spent
+                self.remember_spent_credit(debit_id, credit_id, spent)
+        return amount - reduction
 
     def settle_restored_advances(self) -> None:
         # If payable earnings clear a restored advance, preserve their source for its reversal.
@@ -135,10 +143,7 @@ class _Projection:
         return amount
 
     def debit(self, operation: FinanceOperation, amount: int) -> None:
-        reduction = min(self.due, amount)
-        self.due -= reduction
-        self.remember_spent_credits(operation, reduction)
-        outstanding = amount - reduction
+        outstanding = self.spend_due(operation.id, amount)
         if not outstanding:
             return
         deficit = self.deficits.setdefault(
@@ -147,12 +152,35 @@ class _Projection:
         for identifier, cash in self.cash.items():
             allocation = min(outstanding, cash.unallocated)
             if allocation:
-                deficit.cash[identifier] = deficit.cash.get(identifier, 0) + allocation
-                cash.allocated_overpayment += allocation
+                self.allocate_overpayment(deficit, identifier, allocation)
                 outstanding -= allocation
             if not outstanding:
                 break
         deficit.uncovered += outstanding
+
+    def allocate_overpayment(
+        self, deficit: _Deficit, cash_id: UUID, amount: int
+    ) -> None:
+        deficit.cash[cash_id] = deficit.cash.get(cash_id, 0) + amount
+        self.cash[cash_id].allocated_overpayment += amount
+
+    def reclaim_cash(self, cash_id: UUID, amount: int) -> None:
+        # A known payout or advance allocation takes precedence over pooled cash evidence.
+        cash = self.cash[cash_id]
+        needed = max(0, amount - cash.unallocated)
+        for deficit in self.deficits.values():
+            if not needed:
+                break
+            if deficit.operation.kind == "reversal":
+                continue
+            released = min(needed, deficit.cash.get(cash_id, 0))
+            if released:
+                deficit.cash[cash_id] -= released
+                deficit.uncovered += released
+                cash.allocated_overpayment -= released
+                needed -= released
+        if needed:
+            raise ValueError("inconsistent financial cash allocation")
 
     def retire_deficit(self, operation_id: UUID) -> int:
         deficit = self.deficits.pop(operation_id, None)
@@ -170,17 +198,31 @@ class _Projection:
         # Remove only the still-open advance and excess supported by this cash document.
         if cash := self.cash.pop(source.id, None):
             amount -= cash.advance
-            for deficit in self.deficits.values():
-                amount -= deficit.cash.pop(source.id, 0)
             for credit_id, allocations in self.credit_allocations.items():
                 if previously_covered := allocations.pop(source.id, 0):
                     released_credits[credit_id] = (
                         released_credits.get(credit_id, 0) + previously_covered
                     )
-        for identifier, previous in released_credits.items():
-            restored = min(amount, previous)
+            for deficit in self.deficits.values():
+                covered = deficit.cash.pop(source.id, 0)
+                amount -= covered
+                if covered and deficit.operation.kind != "reversal":
+                    # The remaining debit directly consumes the credit released by this payout.
+                    for credit_id, available in released_credits.items():
+                        moved = min(covered, available)
+                        if moved:
+                            self.remember_spent_credit(
+                                deficit.operation.id, credit_id, moved
+                            )
+                            released_credits[credit_id] -= moved
+                            covered -= moved
+                        if not covered:
+                            break
+        for identifier, restored in released_credits.items():
             self.credit(self.operations[identifier], restored)
             amount -= restored
+        if amount < 0:
+            raise ValueError("inconsistent financial credit allocation")
         self.credit(operation, amount)
 
     def reverse_credit(
@@ -191,18 +233,27 @@ class _Projection:
         remaining = -operation.amount_kopecks - available
         # A voided credit no longer settles the still-valid advances it paid down.
         for identifier, previous in self.credit_allocations.pop(source.id, {}).items():
-            if cash := self.cash.get(identifier):
-                restored = min(previous, cash.unallocated)
-                cash.advance += restored
-                remaining -= restored
+            self.reclaim_cash(identifier, previous)
+            self.cash[identifier].advance += previous
+            remaining -= previous
         for identifier, allocations in tuple(self.spent_credits.items()):
             previous = allocations.pop(source.id, 0)
+            if not previous:
+                continue
+            remaining -= previous
             debit = self.operations[identifier]
-            if previous and debit.kind in {"adjustment", "accrual_delta"}:
-                reapplied = min(remaining, previous)
-                self.debit(debit, reapplied)
-                remaining -= reapplied
-        self.debit(operation, remaining)
+            if debit.kind != "payout":
+                self.debit(debit, previous)
+                continue
+            self.reclaim_cash(identifier, previous)
+            outstanding = self.spend_due(identifier, previous)
+            if outstanding:
+                deficit = self.deficits.setdefault(
+                    operation.id, _Deficit(operation, uncovered=0)
+                )
+                self.allocate_overpayment(deficit, identifier, outstanding)
+        if remaining:
+            raise ValueError("inconsistent financial credit allocation")
         self.settle_restored_advances()
 
     def reverse(self, operation: FinanceOperation) -> None:

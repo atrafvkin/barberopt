@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from random import Random
 from secrets import token_urlsafe
 from threading import Barrier
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ from test_workday_inventory import report_payload
 from barberopt.auth.models import Account, Role
 from barberopt.bootstrap import DEMO_ACCOUNTS, bootstrap_demo
 from barberopt.config import Settings
+from barberopt.finance.balances import fold_balance
 from barberopt.finance.ledger import account_balance, pending_violation_reversals
 from barberopt.finance.models import FinanceOperation
 from barberopt.main import create_app
@@ -524,6 +526,219 @@ def test_linked_reversals_keep_reason_for_unpaid_debit(
     assert reverse(client, debit["id"], "undo-debit").status_code == 200
     resolved = state(session_factory, scenario)
     assert resolved.due_kopecks == resolved.unreconciled_debit_kopecks == 0
+
+
+def test_payout_reversal_releases_the_credit_it_inherited(
+    client, scenario, session_factory
+):
+    first = adjustment(client, scenario, 90_000, "credit-a").json()
+    other = adjustment(client, scenario, 50_000, "credit-b").json()
+    settlement = quote_and_post(client, scenario, 80_000, "paid-a")
+    assert settlement["payout_settlement_kopecks"] == 80_000
+    undo_first = reverse(client, first["id"], "undo-a")
+    assert undo_first.status_code == 200
+    assert [
+        (str(row.operation_id), row.amount_kopecks)
+        for row in state(session_factory, scenario).overpayments
+    ] == [(undo_first.json()["id"], 30_000)]
+    advance = quote_and_post(client, scenario, 60_000, "advance", resource="advances")
+    assert advance["payout_advance_kopecks"] == 60_000
+    assert reverse(client, settlement["id"], "undo-paid-a").status_code == 200
+    intermediate = state(session_factory, scenario)
+    assert intermediate.advance_kopecks == 10_000 and not intermediate.overpayments
+    undo_other = reverse(client, other["id"], "undo-b")
+    assert undo_other.status_code == 200
+    assert reverse(client, other["id"], "undo-b").json() == undo_other.json()
+    remaining = state(session_factory, scenario)
+    assert remaining.advance_kopecks == 60_000 and not remaining.overpayments
+    assert remaining.due_kopecks == remaining.unreconciled_debit_kopecks == 0
+
+    day = ended_workday(client, scenario)
+    report_tips(client, day, 35_000)
+    after_shift = state(session_factory, scenario)
+    assert (after_shift.due_kopecks, after_shift.advance_kopecks) == (0, 25_000)
+    assert not after_shift.overpayments and not after_shift.unreconciled_debits
+    with session_factory() as session:
+        operations = session.scalars(
+            select(FinanceOperation)
+            .where(FinanceOperation.organization_id == scenario.organization_id)
+            .order_by(FinanceOperation.sequence)
+        ).all()
+        assert [row.amount_kopecks for row in operations] == [
+            90_000,
+            50_000,
+            -80_000,
+            -90_000,
+            -60_000,
+            80_000,
+            -50_000,
+            35_000,
+        ]
+        assert operations[2].payout_settlement_kopecks == 80_000
+        assert operations[4].payout_advance_kopecks == 60_000
+
+
+def test_paid_credit_reversal_attributes_excess_to_its_own_payment(
+    client, scenario, session_factory
+):
+    assert opening(client, scenario, 20_000).status_code == 200
+    unrelated = quote_and_post(client, scenario, 20_000, "earlier-settlement")
+    credit = adjustment(client, scenario, 60_000, "paid-credit").json()
+    tied = quote_and_post(client, scenario, 60_000, "credit-settlement")
+    reversal = reverse(client, credit["id"], "undo-paid-credit")
+    assert reversal.status_code == 200
+    assert reverse(client, unrelated["id"], "undo-earlier").status_code == 200
+    after_unrelated = state(session_factory, scenario)
+    assert (after_unrelated.due_kopecks, after_unrelated.overpayment_kopecks) == (
+        20_000,
+        60_000,
+    )
+    assert str(after_unrelated.overpayments[0].operation_id) == reversal.json()["id"]
+    assert reverse(client, tied["id"], "undo-tied").status_code == 200
+    final = state(session_factory, scenario)
+    assert final.due_kopecks == 20_000 and not final.overpayments
+    assert not final.unreconciled_debits and not final.advance_kopecks
+
+
+@pytest.mark.parametrize("reverse_cash_first", [False, True])
+def test_paid_credit_and_independent_debit_keep_separate_causes(
+    client, scenario, session_factory, reverse_cash_first
+):
+    credit = adjustment(client, scenario, 90_000, "credit").json()
+    paid = quote_and_post(client, scenario, 90_000, "paid")
+    debit = adjustment(client, scenario, -90_000, "independent-debit").json()
+    quote_and_post(client, scenario, 60_000, "advance", resource="advances")
+    if reverse_cash_first:
+        assert reverse(client, paid["id"], "undo-paid").status_code == 200
+        after_cash = state(session_factory, scenario)
+        assert (after_cash.advance_kopecks, after_cash.overpayment_kopecks) == (
+            60_000,
+            0,
+        )
+    void_credit = reverse(client, credit["id"], "undo-credit")
+    assert void_credit.status_code == 200
+    after_credit = state(session_factory, scenario)
+    assert [
+        (str(row.operation_id), row.amount_kopecks)
+        for row in (after_credit.unreconciled_debits)
+    ] == [(debit["id"], 90_000)]
+    if not reverse_cash_first:
+        assert [
+            (str(row.operation_id), row.amount_kopecks)
+            for row in (after_credit.overpayments)
+        ] == [(void_credit.json()["id"], 90_000)]
+        assert reverse(client, paid["id"], "undo-paid").status_code == 200
+    assert reverse(client, debit["id"], "undo-debit").status_code == 200
+    remaining = state(session_factory, scenario)
+    assert (
+        remaining.due_kopecks,
+        remaining.advance_kopecks,
+        remaining.overpayment_kopecks,
+        remaining.unreconciled_debit_kopecks,
+    ) == (0, 60_000, 0, 0)
+
+
+def test_replay_preserves_intentional_advances_through_varied_linked_reversals():
+    rng = Random(506_841)
+
+    def exercise(account: tuple[UUID, UUID]) -> None:
+        journal: list[FinanceOperation] = []
+        active: dict[UUID, FinanceOperation] = {}
+
+        def append(kind: str, amount: int, **facts) -> FinanceOperation:
+            sequence = len(journal) + 1
+            row = FinanceOperation(
+                id=UUID(int=sequence),
+                organization_id=account[0],
+                employee_id=account[1],
+                sequence=sequence,
+                kind=kind,
+                amount_kopecks=amount,
+                **facts,
+            )
+            journal.append(row)
+            if kind != "reversal":
+                active[row.id] = row
+            return row
+
+        def cancel(identifier: UUID) -> None:
+            source = active.pop(identifier)
+            append("reversal", -source.amount_kopecks, related_operation_id=source.id)
+
+        def payout(amount: int, due: int) -> FinanceOperation:
+            settlement = min(amount, due)
+            return append(
+                "payout",
+                -amount,
+                payout_total_kopecks=amount,
+                payout_settlement_kopecks=settlement,
+                payout_advance_kopecks=amount - settlement,
+            )
+
+        def buckets():
+            state = fold_balance(journal)
+            actual_cash = sum(row.payout_total_kopecks or 0 for row in active.values())
+            intentional_cash = sum(
+                row.payout_advance_kopecks or 0 for row in active.values()
+            )
+            assert state.balance_kopecks == sum(
+                row.amount_kopecks for row in active.values()
+            )
+            assert state.balance_kopecks == (
+                state.due_kopecks
+                - state.advance_kopecks
+                - state.overpayment_kopecks
+                - state.unreconciled_debit_kopecks
+            )
+            assert state.advance_kopecks <= intentional_cash
+            assert state.advance_kopecks + state.overpayment_kopecks <= actual_cash
+            assert not (state.due_kopecks and state.advance_kopecks)
+            assert all(
+                item.operation_id in active for item in state.unreconciled_debits
+            )
+            return state
+
+        retained = payout(rng.randint(1, 150), due=0).id
+        for _ in range(30):
+            current = buckets()
+            choice = rng.randrange(5)
+            choices = [identifier for identifier in active if identifier != retained]
+            amount = rng.randint(1, 160)
+            if choice == 0 and choices:
+                cancel(rng.choice(choices))
+            elif choice <= 2:
+                append("adjustment", amount if choice == 1 else -amount)
+            else:
+                payout(amount, current.due_kopecks)
+        removable = [
+            row.id
+            for row in active.values()
+            if row.kind != "payout" or row.payout_settlement_kopecks
+        ]
+        rng.shuffle(removable)
+        for identifier in removable:
+            cancel(identifier)
+            buckets()
+
+        advances = sum(row.payout_advance_kopecks for row in active.values())
+        remaining = buckets()
+        assert remaining.advance_kopecks == advances
+        assert (
+            remaining.due_kopecks
+            == remaining.overpayment_kopecks
+            == remaining.unreconciled_debit_kopecks
+            == 0
+        )
+        assert fold_balance(reversed(journal)) == remaining
+        earned = advances // 2 + 1
+        append("accrual", earned)
+        after = fold_balance(journal)
+        assert after.due_kopecks == 0
+        assert after.advance_kopecks == advances - earned
+        assert not after.overpayments and not after.unreconciled_debits
+
+    for example in range(120):
+        exercise((UUID(int=1), UUID(int=example + 10)))
 
 
 @pytest.mark.parametrize("same_key", [False, True])
