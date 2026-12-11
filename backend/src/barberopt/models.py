@@ -1,4 +1,5 @@
 from barberopt.auth.models import Account, AccountBranch, AccountEvent, AuthSession
+from barberopt.finance.models import FinanceOperation
 from barberopt.integrations.dikidi_control.models import DikidiConnection, DikidiSyncJob
 from barberopt.integrations.dikidi_data.models import (
     DikidiCategoryRule,
@@ -74,6 +75,7 @@ __all__ = [
     "EmployeeBranch",
     "ExternalIdentity",
     "ExternalSource",
+    "FinanceOperation",
     "ImportRun",
     "InventoryAdminGrant",
     "InventoryBalance",
