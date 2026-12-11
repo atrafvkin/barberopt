@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
+from test_workday_inventory import report_payload
 
 from barberopt.auth.models import Account, Role
 from barberopt.bootstrap import DEMO_ACCOUNTS, bootstrap_demo
@@ -147,6 +148,114 @@ def state(session_factory, scenario):
             - result.unreconciled_debit_kopecks
         )
         return result
+
+
+def ended_workday(client, scenario):
+    login(client, scenario, Role.MASTER)
+    arrival = client.post(
+        "/api/v1/workdays/check-in",
+        json={"branch_id": str(scenario.branch_id), "request_id": str(uuid4())},
+    )
+    assert arrival.status_code == 200
+    day = f"/api/v1/workdays/{arrival.json()['id']}"
+    assert client.post(f"{day}/finish").status_code == 200
+    return day
+
+
+def report_tips(client, day, amount, *, previous=None):
+    edit = {"base_version": previous, "tips_kopecks": amount, "services_complete": True}
+    preview = client.post(f"{day}/report/preview", json=edit)
+    assert preview.status_code == 200, preview.json()
+    result = client.post(
+        f"{day}/report/confirm",
+        json=report_payload(
+            edit,
+            preview.json(),
+            str(uuid4()),
+            reason="Подтверждена сумма чаевых" if previous is not None else None,
+        ),
+    )
+    assert result.status_code == 200, result.json()
+    assert result.json()["snapshot"]["totals"]["earnings_kopecks"] == amount
+
+
+def test_rebuilt_report_clears_its_payout_excess_and_keeps_other_claims(
+    client, scenario, session_factory
+):
+    day = ended_workday(client, scenario)
+    report_tips(client, day, 100_000)
+    login(client, scenario)
+    payout = quote_and_post(client, scenario, 100_000, "paid-report")
+    report_tips(client, day, 60_000, previous=1)
+    assert state(session_factory, scenario).overpayment_kopecks == 40_000
+    report_tips(client, day, 100_000, previous=2)
+    restored = state(session_factory, scenario)
+    assert restored.due_kopecks == restored.overpayment_kopecks == 0
+
+    report_tips(client, day, 60_000, previous=3)
+    report_tips(client, day, 50_000, previous=4)
+    with session_factory() as session:
+        deltas = session.scalars(
+            select(FinanceOperation)
+            .where(
+                FinanceOperation.kind == "accrual_delta",
+                FinanceOperation.report_version.in_((4, 5)),
+            )
+            .order_by(FinanceOperation.report_version)
+        ).all()
+
+    other_day = ended_workday(client, scenario)
+    report_tips(client, other_day, 20_000)
+    after_other = state(session_factory, scenario)
+    assert (after_other.due_kopecks, after_other.overpayment_kopecks) == (
+        20_000,
+        50_000,
+    )
+    login(client, scenario)
+    unrelated = adjustment(client, scenario, -30_000, "unrelated-report-debit").json()
+    quote_and_post(client, scenario, 10_000, "retained-advance", resource="advances")
+    report_tips(client, day, 75_000, previous=5)
+    partial = state(session_factory, scenario)
+    assert partial.advance_kopecks == 10_000 and partial.due_kopecks == 0
+    assert {
+        str(item.operation_id): item.amount_kopecks for item in partial.overpayments
+    } == {
+        str(deltas[0].id): 25_000,
+        unrelated["id"]: 10_000,
+    }
+
+    report_tips(client, day, 100_000, previous=6)
+    remaining = state(session_factory, scenario)
+    assert remaining.advance_kopecks == 10_000
+    assert {
+        str(item.operation_id): item.amount_kopecks for item in remaining.overpayments
+    } == {unrelated["id"]: 10_000}
+    report_tips(client, day, 115_000, previous=7)
+    extra = state(session_factory, scenario)
+    assert (extra.due_kopecks, extra.advance_kopecks, extra.overpayment_kopecks) == (
+        5000,
+        0,
+        10_000,
+    )
+    assert reverse(client, payout["id"], "undo-report-payout").status_code == 200
+    final = state(session_factory, scenario)
+    assert (final.due_kopecks, final.overpayment_kopecks) == (95_000, 0)
+
+
+def test_rebuilt_report_clears_its_uncovered_debit(client, scenario, session_factory):
+    day = ended_workday(client, scenario)
+    report_tips(client, day, 5000)
+    login(client, scenario)
+    assert adjustment(client, scenario, -5000, "offset").status_code == 200
+    report_tips(client, day, 3000, previous=1)
+    assert state(session_factory, scenario).unreconciled_debit_kopecks == 2000
+    report_tips(client, day, 3800, previous=2)
+    partial = state(session_factory, scenario)
+    assert partial.due_kopecks == partial.overpayment_kopecks == 0
+    assert partial.unreconciled_debit_kopecks == 1200
+    report_tips(client, day, 5000, previous=3)
+    final = state(session_factory, scenario)
+    assert final.unreconciled_debit_kopecks == final.due_kopecks == 0
 
 
 def test_effective_date_preview_and_retry_after_later_credit(
@@ -366,6 +475,55 @@ def test_opening_advance_reversal_after_earnings(client, scenario, session_facto
         and result.advance_kopecks == result.overpayment_kopecks == 0
     )
     assert opening(client, scenario, 500, key="reopen").status_code == 409
+
+
+@pytest.mark.parametrize("advance_first", [False, True])
+def test_linked_reversals_restore_the_remaining_deliberate_advance(
+    client, scenario, session_factory, advance_first
+):
+    if not advance_first:
+        credit = adjustment(client, scenario, 100_000, "credit").json()
+    first = quote_and_post(client, scenario, 100_000, "first")
+    assert first["payout_advance_kopecks"] == (100_000 if advance_first else 0)
+    if advance_first:
+        credit = adjustment(client, scenario, 100_000, "credit").json()
+    second = quote_and_post(client, scenario, 100_000, "remaining", resource="advances")
+    assert second["payout_advance_kopecks"] == 100_000
+    reversed_payout = reverse(client, first["id"], "undo-first")
+    assert reversed_payout.status_code == 200
+    assert reversed_payout.json()["related_operation_id"] == first["id"]
+    transferred = state(session_factory, scenario)
+    assert transferred.due_kopecks == transferred.advance_kopecks == 0
+
+    reversed_credit = reverse(client, credit["id"], "undo-credit")
+    assert reversed_credit.status_code == 200
+    assert reversed_credit.json()["related_operation_id"] == credit["id"]
+    assert reverse(client, credit["id"], "undo-credit").json() == reversed_credit.json()
+    remaining = state(session_factory, scenario)
+    assert remaining.advance_kopecks == 100_000
+    assert (
+        remaining.due_kopecks
+        == remaining.overpayment_kopecks
+        == remaining.unreconciled_debit_kopecks
+        == 0
+    )
+    assert reverse(client, second["id"], "undo-last-advance").status_code == 200
+    final = state(session_factory, scenario)
+    assert final.balance_kopecks == final.due_kopecks == final.advance_kopecks == 0
+
+
+def test_linked_reversals_keep_reason_for_unpaid_debit(
+    client, scenario, session_factory
+):
+    credit = adjustment(client, scenario, 1000, "credit").json()
+    debit = adjustment(client, scenario, -1000, "debit").json()
+    assert reverse(client, credit["id"], "undo-credit").status_code == 200
+    pending = state(session_factory, scenario)
+    assert pending.unreconciled_debit_kopecks == 1000 and not pending.overpayments
+    assert str(pending.unreconciled_debits[0].operation_id) == debit["id"]
+    assert reverse(client, debit["id"], "undo-debit").status_code == 200
+    resolved = state(session_factory, scenario)
+    assert resolved.due_kopecks == resolved.unreconciled_debit_kopecks == 0
 
 
 @pytest.mark.parametrize("same_key", [False, True])
