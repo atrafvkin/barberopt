@@ -89,6 +89,8 @@ def _scoped_employees(
 
 
 def _employee_views(organization_id: UUID, employee_ids):
+    opening = aliased(FinanceOperation, name="opening")
+    reversal = aliased(FinanceOperation, name="opening_reversal")
     return (
         select(
             Employee.id,
@@ -98,12 +100,32 @@ def _employee_views(organization_id: UUID, employee_ids):
                 (Account.disabled_at.is_not(None), "archived"),
                 else_="active",
             ).label("login_status"),
+            case(
+                (opening.id.is_(None), "not_recorded"),
+                (reversal.id.is_not(None), "reversed"),
+                else_="recorded",
+            ).label("opening_status"),
+            opening.id.label("opening_operation_id"),
         )
         .outerjoin(
             Account,
             (Account.organization_id == Employee.organization_id)
             & (Account.employee_id == Employee.id)
             & (Account.role == Role.MASTER),
+        )
+        .outerjoin(
+            opening,
+            (opening.organization_id == Employee.organization_id)
+            & (opening.employee_id == Employee.id)
+            & (opening.sequence == 1)
+            & (opening.kind == "opening"),
+        )
+        .outerjoin(
+            reversal,
+            (reversal.organization_id == Employee.organization_id)
+            & (reversal.employee_id == Employee.id)
+            & (reversal.kind == "reversal")
+            & (reversal.related_operation_id == opening.id),
         )
         .where(
             Employee.organization_id == organization_id, Employee.id.in_(employee_ids)
@@ -173,6 +195,8 @@ def master_view(
         employee_id=row.id,
         name=row.name,
         login_status=row.login_status,
+        opening_status=row.opening_status,
+        opening_operation_id=row.opening_operation_id,
         balance=BalanceView.model_validate(
             balances.get(employee_id) or fold_balance(())
         ),
@@ -222,6 +246,8 @@ def master_list(
                 employee_id=row.id,
                 name=row.name,
                 login_status=row.login_status,
+                opening_status=row.opening_status,
+                opening_operation_id=row.opening_operation_id,
                 balance=BalanceView.model_validate(
                     balances.get(row.id) or fold_balance(())
                 ),
@@ -490,7 +516,7 @@ def _posting_issues(
         totals_by_day[row.workday_id] = (row.report_version, cumulative, row.id)
         reference_valid = (
             state == "complete"
-            and totals is not None
+            and isinstance(totals, dict)
             and ended is not None
             and row.period_starts_at == started
             and row.period_ends_at == ended

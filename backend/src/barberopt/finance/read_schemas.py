@@ -17,6 +17,7 @@ type OperationKind = Literal[
     "accrual", "accrual_delta", "payout", "adjustment", "opening", "reversal"
 ]
 type LoginStatus = Literal["active", "archived", "not_linked"]
+type OpeningStatus = Literal["not_recorded", "recorded", "reversed"]
 Offset = Annotated[int, Field(ge=0)]
 Limit = Annotated[int, Field(ge=1, le=200)]
 
@@ -27,7 +28,9 @@ class TimeFilter(BaseModel):
     period: PeriodKind = "month"
     anchor_date: date | None = None
     start_date: date | None = None
-    end_date: date | None = None
+    end_date: date | None = Field(
+        default=None, description="включительная локальная дата для custom"
+    )
 
 
 class FactFilter(TimeFilter):
@@ -43,7 +46,9 @@ class DetailFilter(BaseModel):
 
 
 class CardFilter(FactFilter):
-    operation_kind: OperationKind | None = None
+    operation_kind: OperationKind | None = Field(
+        default=None, description="фильтрует операции журнала в пределах периода"
+    )
 
 
 class OverviewFilter(CardFilter):
@@ -97,6 +102,7 @@ class ReadPeriod(BaseModel):
 
 
 class BalanceTotals(BaseModel):
+    basis: Literal["recorded_finance_operations"] = "recorded_finance_operations"
     employee_count: int
     due_kopecks: int
     advance_kopecks: int
@@ -116,6 +122,7 @@ class OverpaymentView(BaseModel):
 class BalanceView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    basis: Literal["recorded_finance_operations"] = "recorded_finance_operations"
     balance_kopecks: int
     due_kopecks: int
     advance_kopecks: int
@@ -130,6 +137,8 @@ class MasterBalance(BaseModel):
     employee_id: UUID
     name: str
     login_status: LoginStatus
+    opening_status: OpeningStatus
+    opening_operation_id: UUID | None
     balance: BalanceView
 
 
@@ -191,11 +200,13 @@ class VisitMetrics(BaseModel):
     identity_basis: Literal["dikidi_visit_or_manual_group_in_workday"] = (
         "dikidi_visit_or_manual_group_in_workday"
     )
-    known_visits: int
+    known_visits: int = Field(description="различимые визиты по подтверждённым данным")
     services_without_visit: int
     known_visits_with_unknown_prices: int
     priced_visits: int
-    priced_visit_services_kopecks: int | None
+    priced_visit_services_kopecks: int | None = Field(
+        description="стоимость услуг в визитах, где известны все выбранные цены"
+    )
     average_service_check_kopecks: int | None
     complete: bool
 
@@ -204,7 +215,9 @@ class EarningsSummary(BaseModel):
     status_counts: dict[FinanceReportStatus, int]
     confirmed_report_count: int
     posted_workday_count: int
-    confirmed_amounts: ReportAmounts
+    confirmed_amounts: ReportAmounts = Field(
+        description="подтверждённая стоимость услуг и продаж без утверждения о поступлении денег"
+    )
     confirmed_service_quantity: int | None
     known_services_without_price: int
     visits: VisitMetrics
@@ -244,7 +257,9 @@ class PeriodEarnings(BaseModel):
 
 class FinanceOverview(PeriodEarnings):
     employee_id: UUID | None
-    all_time_balance_for_scoped_employees: BalanceTotals
+    all_time_balance_for_scoped_employees: BalanceTotals = Field(
+        description="сумма раздельных остатков мастеров за всю историю. один счёт может входить в несколько филиалов"
+    )
 
 
 class MasterCard(PeriodEarnings):
@@ -263,7 +278,10 @@ class LedgerEntry(BaseModel):
     sequence: int
     kind: OperationKind
     amount_kopecks: int
-    category_amount_kopecks: int | None = None
+    category_amount_kopecks: int | None = Field(
+        default=None,
+        description="часть начисления выбранной категории. исходная сумма сохранена в amount_kopecks",
+    )
     effective_at: AwareDatetime
     recorded_at: AwareDatetime
     activity_at: AwareDatetime
