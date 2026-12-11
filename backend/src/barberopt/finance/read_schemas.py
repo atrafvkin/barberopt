@@ -196,16 +196,23 @@ class ShiftEarnings(BaseModel):
     posted_rewards: RewardBreakdown | None
 
 
-class VisitMetrics(BaseModel):
+class VisitCoverageCounts(BaseModel):
+    known_visits: int
+    services_without_visit: int
+    known_visits_with_unknown_prices: int
+
+
+class VisitMetrics(VisitCoverageCounts):
     identity_basis: Literal["dikidi_visit_or_manual_group_in_workday"] = (
         "dikidi_visit_or_manual_group_in_workday"
     )
     known_visits: int = Field(description="различимые визиты по подтверждённым данным")
-    services_without_visit: int
-    known_visits_with_unknown_prices: int
+    latest_reports: VisitCoverageCounts = Field(
+        description="отдельный подсчёт по последним сохранённым версиям, включая отчёты на сверке"
+    )
     priced_visits: int
     priced_visit_services_kopecks: int | None = Field(
-        description="стоимость услуг в визитах, где известны все выбранные цены"
+        description="стоимость услуг в подтверждённых визитах, где известны все выбранные цены"
     )
     average_service_check_kopecks: int | None
     complete: bool

@@ -24,6 +24,7 @@ from barberopt.finance.read_schemas import (
     RewardBreakdown,
     ShiftEarnings,
     TimeFilter,
+    VisitCoverageCounts,
     VisitMetrics,
 )
 from barberopt.organizations.models import Branch
@@ -450,14 +451,61 @@ def _source_clients(lines: list[ServiceLine]) -> set[UUID]:
     }
 
 
+class VisitAccumulator:
+    def __init__(self) -> None:
+        self.services_without_visit = 0
+        self.services_without_price = 0
+        self.priced_lines: dict[VisitKey, dict[UUID, int]] = defaultdict(dict)
+        self.unpriced_visits: set[VisitKey] = set()
+
+    def add(self, view: ShiftEarnings, snapshot: WorkdayReportSnapshot) -> int:
+        lines = list(service_lines(snapshot))
+        source_clients = _source_clients(lines)
+        quantity = 0
+        for line in lines:
+            if view.category is not None and line.category != view.category:
+                continue
+            quantity += line.quantity
+            if line.gross_kopecks is None:
+                self.services_without_price += line.quantity
+            if line.client_id is None:
+                self.services_without_visit += line.quantity
+                continue
+            key = _visit_key(view.workday_id, line.client_id, source_clients)
+            if line.gross_kopecks is None:
+                self.unpriced_visits.add(key)
+            else:
+                agreed = self.priced_lines[key].setdefault(
+                    line.occurrence_id, line.gross_kopecks
+                )
+                if agreed != line.gross_kopecks:
+                    self.unpriced_visits.add(key)
+        return quantity
+
+    def counts(self) -> VisitCoverageCounts:
+        return VisitCoverageCounts(
+            known_visits=len(self.priced_lines.keys() | self.unpriced_visits),
+            services_without_visit=self.services_without_visit,
+            known_visits_with_unknown_prices=len(self.unpriced_visits),
+        )
+
+    def priced_visit_totals(self) -> list[int]:
+        return [
+            sum(lines.values())
+            for key, lines in self.priced_lines.items()
+            if key not in self.unpriced_visits
+        ]
+
+    def complete(self) -> bool:
+        return not (self.services_without_visit or self.unpriced_visits)
+
+
 class EarningsAccumulator:
     def __init__(self) -> None:
         self.status_counts: Counter[FinanceReportStatus] = Counter()
-        self.confirmed_count = self.posted_count = self.known_services_without_price = 0
-        self.services_without_visit = 0
-        self.priced_visits: dict[VisitKey, dict[UUID, int]] = defaultdict(dict)
-        self.unpriced_visits: set[VisitKey] = set()
-        self.observed_unpriced_visits: set[VisitKey] = set()
+        self.confirmed_count = self.posted_count = 0
+        self.confirmed_visits = VisitAccumulator()
+        self.latest_visits = VisitAccumulator()
         self.confirmed_amounts: Counter[str] = Counter()
         self.posted_rewards: Counter[str] = Counter()
         self.additive: Counter[str] = Counter()
@@ -476,57 +524,22 @@ class EarningsAccumulator:
         ):
             self.additive["preliminary"] += view.preliminary.known_earnings_kopecks
         if row.latest_snapshot is not None:
-            lines = list(service_lines(row.latest_snapshot))
-            source_clients = _source_clients(lines)
-            for line in lines:
-                if view.category is not None and line.category != view.category:
-                    continue
-                if line.client_id is None:
-                    self.services_without_visit += line.quantity
-                if line.gross_kopecks is None:
-                    self.known_services_without_price += line.quantity
-                    if line.client_id is not None:
-                        self.observed_unpriced_visits.add(
-                            _visit_key(view.workday_id, line.client_id, source_clients)
-                        )
-
+            self.latest_visits.add(view, row.latest_snapshot)
         snapshot = row.confirmed_snapshot
         if snapshot is None or view.confirmed is None:
             return
         self.confirmed_count += 1
         _add_amounts(self.confirmed_amounts, view.confirmed.amounts)
-        lines = list(service_lines(snapshot))
-        source_clients = _source_clients(lines)
-        selected = [
-            line
-            for line in lines
-            if view.category is None or line.category == view.category
-        ]
+        quantity = self.confirmed_visits.add(view, snapshot)
         if snapshot.services_complete:
-            self.additive["service_quantity"] += sum(line.quantity for line in selected)
-        for line in selected:
-            if line.client_id is None:
-                continue
-            key = _visit_key(view.workday_id, line.client_id, source_clients)
-            if line.gross_kopecks is None:
-                self.unpriced_visits.add(key)
-            else:
-                lines_by_id = self.priced_visits[key]
-                agreed = lines_by_id.setdefault(line.occurrence_id, line.gross_kopecks)
-                if agreed != line.gross_kopecks:
-                    self.unpriced_visits.add(key)
+            self.additive["service_quantity"] += quantity
 
     def summary(self) -> EarningsSummary:
-        priced = {
-            key: sum(amounts.values())
-            for key, amounts in self.priced_visits.items()
-            if key not in self.unpriced_visits
-        }
-        known_visit_count = len(self.priced_visits.keys() | self.unpriced_visits)
+        priced = self.confirmed_visits.priced_visit_totals()
         complete = bool(self.confirmed_count) and not (
             self.status_counts["not_confirmed"] or self.status_counts["review_required"]
         )
-        priced_total = sum(priced.values()) if priced else None
+        priced_total = sum(priced) if priced else None
         return EarningsSummary(
             status_counts={
                 status: self.status_counts[status] for status in REPORT_STATUSES
@@ -535,13 +548,10 @@ class EarningsAccumulator:
             posted_workday_count=self.posted_count,
             confirmed_amounts=ReportAmounts(**self.confirmed_amounts),
             confirmed_service_quantity=self.additive.get("service_quantity"),
-            known_services_without_price=self.known_services_without_price,
+            known_services_without_price=self.latest_visits.services_without_price,
             visits=VisitMetrics(
-                known_visits=known_visit_count,
-                services_without_visit=self.services_without_visit,
-                known_visits_with_unknown_prices=len(
-                    self.unpriced_visits | self.observed_unpriced_visits
-                ),
+                **self.confirmed_visits.counts().model_dump(),
+                latest_reports=self.latest_visits.counts(),
                 priced_visits=len(priced),
                 priced_visit_services_kopecks=priced_total,
                 average_service_check_kopecks=(
@@ -550,11 +560,8 @@ class EarningsAccumulator:
                     else None
                 ),
                 complete=complete
-                and not (
-                    self.services_without_visit
-                    or self.unpriced_visits
-                    or self.observed_unpriced_visits
-                ),
+                and self.confirmed_visits.complete()
+                and self.latest_visits.complete(),
             ),
             confirmed_amounts_complete=complete,
             posted_earnings_kopecks=self.additive.get("posted"),

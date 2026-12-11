@@ -519,8 +519,13 @@ def test_overview_keeps_period_and_balances_separate(client, example):
     assert earnings["preliminary_known_earnings_kopecks"] == 188_400
     assert earnings["confirmed_amounts_complete"] is False
     assert earnings["visits"]["known_visits"] == 4
-    assert earnings["visits"]["services_without_visit"] == 1
-    assert earnings["visits"]["known_visits_with_unknown_prices"] == 1
+    assert earnings["visits"]["services_without_visit"] == 0
+    assert earnings["visits"]["known_visits_with_unknown_prices"] == 0
+    assert earnings["visits"]["latest_reports"] == {
+        "known_visits": 5,
+        "known_visits_with_unknown_prices": 1,
+        "services_without_visit": 1,
+    }
     assert earnings["visits"]["priced_visits"] == 4
     assert earnings["visits"]["average_service_check_kopecks"] == 155_000
     assert view["all_time_balance_for_scoped_employees"] == {
@@ -939,3 +944,68 @@ def test_current_buckets_show_overpayment_and_new_payable_separately(
     assert card["balance_kopecks"] == -22_500
     assert card["overpayments"][0]["kind"] == "accrual_delta"
     assert card["overpayments"][0]["reason"] == "сверка фактических услуг"
+
+
+def test_visit_coverage_separates_partial_prices_from_confirmed_visits(
+    client, example, session_factory
+):
+    with session_factory.begin() as session:
+        actor = session.get(Account, example.master_account)
+        draft = session.get(Workday, example.draft_day)
+        _report(
+            session,
+            draft,
+            actor,
+            [_haircut(actor, uuid4(), None)],
+            reasons=("service_amount_unconfirmed", "earnings_incomplete"),
+        )
+        booked = session.get(Workday, example.next_day)
+        old = session.scalar(
+            select(WorkdayReportVersion).where(
+                WorkdayReportVersion.organization_id == example.org_id,
+                WorkdayReportVersion.workday_id == booked.id,
+            )
+        )
+        [line] = old.snapshot["services"]
+        line = ReportService.model_validate(line).model_copy(
+            update={"gross_kopecks": None}
+        )
+        _report(
+            session,
+            booked,
+            actor,
+            [line],
+            version=2,
+            reasons=("service_amount_unconfirmed", "earnings_incomplete"),
+        )
+    _login(client, example)
+    partial = _get(client, "/overview", period="day", anchor_date="2026-03-31")[
+        "earnings"
+    ]
+    assert partial["confirmed_amounts"]["services_kopecks"] is None
+    assert partial["known_services_without_price"] == 1
+    visits = partial["visits"]
+    latest = {
+        "known_visits": 1,
+        "known_visits_with_unknown_prices": 1,
+        "services_without_visit": 0,
+    }
+    assert (
+        visits["known_visits"]
+        == visits["known_visits_with_unknown_prices"]
+        == visits["priced_visits"]
+        == 0
+    )
+    assert visits["latest_reports"] == latest
+    assert visits["average_service_check_kopecks"] is None and not visits["complete"]
+
+    prior = _get(client, "/overview", period="day", anchor_date="2026-03-30")[
+        "earnings"
+    ]
+    assert prior["posted_earnings_kopecks"] == 67_500
+    prior_visits = prior["visits"]
+    assert prior_visits["known_visits"] == prior_visits["priced_visits"] == 1
+    assert prior_visits["known_visits_with_unknown_prices"] == 0
+    assert prior_visits["average_service_check_kopecks"] == 150_000
+    assert prior_visits["latest_reports"] == latest
+    assert not prior_visits["complete"]
