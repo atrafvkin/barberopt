@@ -234,6 +234,7 @@ class PossibleServiceMatch(BaseModel):
 
 class WorkdayReportSnapshot(BaseModel):
     window: ReportWindow
+    finance_enrolled: bool = False
     rule: ReportRuleView
     services: list[ReportService]
     camouflages: list[ReportCamouflage]

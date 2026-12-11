@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from barberopt.auth.models import Account, Role
 from barberopt.errors import APIError
+from barberopt.finance.accrual import accrue_confirmed_report, is_enrolled
 from barberopt.inventory.access import lock_inventory
 from barberopt.scheduling.report_dikidi import observed_report_source
 from barberopt.scheduling.report_earnings import calculate_earnings
@@ -208,6 +209,7 @@ def _prepare(
 
     snapshot = WorkdayReportSnapshot(
         window=window,
+        finance_enrolled=is_enrolled(session, day, stored),
         rule=rule,
         services=lines.services,
         camouflages=lines.camouflages,
@@ -347,4 +349,5 @@ def confirm_report(
     )
     session.add(row)
     session.flush()
+    accrue_confirmed_report(session, account, day, row)
     return version_view(row)
